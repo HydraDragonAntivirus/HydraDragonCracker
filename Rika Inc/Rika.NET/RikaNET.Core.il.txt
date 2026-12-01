@@ -1,0 +1,1676 @@
+﻿// IL Dump of RikaNET.Core.dll  [2026-06-08 06:06:54]
+// Assembly: RikaNET.Core, Version=1.0.0.0, Culture=neutral, PublicKeyToken=null
+
+// ════════════════════════════════════════════════════════
+.class private <Module>
+{
+} // end class
+
+// ════════════════════════════════════════════════════════
+.class public interface RikaNET.Core.Services.IAssemblyWorkspaceService
+{
+  .method public RikaNET.Core.Models.AssemblyProfile get_CurrentProfile()  // Token: 0x06000001
+  {
+    // no body
+  } // end method
+
+  .method public System.Boolean get_HasLoadedAssembly()  // Token: 0x06000002
+  {
+    // no body
+  } // end method
+
+  .method public System.Threading.Tasks.Task`1<RikaNET.Core.Models.AssemblyProfile> LoadAssemblyAsync(System.String filePath, System.Threading.CancellationToken cancellationToken)  // Token: 0x06000003
+  {
+    // no body
+  } // end method
+
+  .method public System.Collections.Generic.IReadOnlyList`1<RikaNET.Core.Models.MethodItem> GetMethodsForType(System.String typeFullName)  // Token: 0x06000004
+  {
+    // no body
+  } // end method
+
+  .method public System.Void SetMethodSelection(System.Int32 token, System.Boolean isSelected)  // Token: 0x06000005
+  {
+    // no body
+  } // end method
+
+  .method public System.Byte[] PrepareAssemblyForProtection(System.Boolean applyVirtualization)  // Token: 0x06000006
+  {
+    // no body
+  } // end method
+
+} // end class
+
+// ════════════════════════════════════════════════════════
+.class public interface RikaNET.Core.Services.IAuthenticationService
+{
+  .method public System.String get_CurrentLicense()  // Token: 0x06000007
+  {
+    // no body
+  } // end method
+
+  .method public System.Threading.Tasks.Task`1<RikaNET.Core.Models.AuthBootstrapState> InitializeAsync(System.Threading.CancellationToken cancellationToken)  // Token: 0x06000008
+  {
+    // no body
+  } // end method
+
+  .method public System.Threading.Tasks.Task`1<RikaNET.Core.Models.AuthResult> SignInAsync(System.String license, System.Boolean rememberLicense, System.Threading.CancellationToken cancellationToken)  // Token: 0x06000009
+  {
+    // no body
+  } // end method
+
+  .method public System.Threading.Tasks.Task`1<RikaNET.Core.Models.AuthResult> ResetHardwareIdAsync(System.String license, System.Threading.CancellationToken cancellationToken)  // Token: 0x0600000A
+  {
+    // no body
+  } // end method
+
+  .method public System.Void SignOut()  // Token: 0x0600000B
+  {
+    // no body
+  } // end method
+
+} // end class
+
+// ════════════════════════════════════════════════════════
+.class public interface RikaNET.Core.Services.IFilePickerService
+{
+  .method public System.Threading.Tasks.Task`1<System.String> PickAssemblyAsync()  // Token: 0x0600000C
+  {
+    // no body
+  } // end method
+
+} // end class
+
+// ════════════════════════════════════════════════════════
+.class public interface RikaNET.Core.Services.ILauncherService
+{
+  .method public System.Threading.Tasks.Task LaunchUriAsync(System.Uri uri)  // Token: 0x0600000D
+  {
+    // no body
+  } // end method
+
+} // end class
+
+// ════════════════════════════════════════════════════════
+.class public interface RikaNET.Core.Services.IProtectionService
+{
+  .method public System.Threading.Tasks.Task`1<RikaNET.Core.Models.ProtectionResult> ProtectAsync(RikaNET.Core.Models.ProtectionRequest request, System.IProgress`1<RikaNET.Core.Models.ProtectionProgress> progress, System.Threading.CancellationToken cancellationToken)  // Token: 0x0600000E
+  {
+    // no body
+  } // end method
+
+} // end class
+
+// ════════════════════════════════════════════════════════
+.class public interface RikaNET.Core.Services.ISettingsStore
+{
+  .method public System.String GetString(System.String key)  // Token: 0x0600000F
+  {
+    // no body
+  } // end method
+
+  .method public System.Boolean GetBoolean(System.String key, System.Boolean defaultValue)  // Token: 0x06000010
+  {
+    // no body
+  } // end method
+
+  .method public System.Void SetString(System.String key, System.String value)  // Token: 0x06000011
+  {
+    // no body
+  } // end method
+
+  .method public System.Void SetBoolean(System.String key, System.Boolean value)  // Token: 0x06000012
+  {
+    // no body
+  } // end method
+
+  .method public System.Void Remove(System.String key)  // Token: 0x06000013
+  {
+    // no body
+  } // end method
+
+} // end class
+
+// ════════════════════════════════════════════════════════
+.class public interface RikaNET.Core.Services.IStringResourceService
+{
+  .method public System.String GetString(System.String key)  // Token: 0x06000014
+  {
+    // no body
+  } // end method
+
+  .method public System.String GetString(System.String key, System.Object[] arguments)  // Token: 0x06000015
+  {
+    // no body
+  } // end method
+
+} // end class
+
+// ════════════════════════════════════════════════════════
+.class public sealed RikaNET.Core.Models.ActivityEntry
+{
+  .field private System.DateTime <Timestamp>k__BackingField
+  .field private System.String <Message>k__BackingField
+  .field private RikaNET.Core.Models.SeverityLevel <Level>k__BackingField
+
+  .method public System.DateTime get_Timestamp()  // Token: 0x06000016
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.ActivityEntry::<Timestamp>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_Timestamp(System.DateTime value)  // Token: 0x06000017
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.ActivityEntry::<Timestamp>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.String get_Message()  // Token: 0x06000018
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.ActivityEntry::<Message>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_Message(System.String value)  // Token: 0x06000019
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.ActivityEntry::<Message>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public RikaNET.Core.Models.SeverityLevel get_Level()  // Token: 0x0600001A
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.ActivityEntry::<Level>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_Level(RikaNET.Core.Models.SeverityLevel value)  // Token: 0x0600001B
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.ActivityEntry::<Level>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.Void .ctor()  // Token: 0x0600001C
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: call System.Object::.ctor
+    IL_0006: ret
+  } // end method
+
+} // end class
+
+// ════════════════════════════════════════════════════════
+.class public sealed RikaNET.Core.Models.AntiTamperMode
+{
+  .field public System.Int32 value__
+  .field public static RikaNET.Core.Models.AntiTamperMode Normal
+  .field public static RikaNET.Core.Models.AntiTamperMode Jit
+
+} // end class
+
+// ════════════════════════════════════════════════════════
+.class public sealed RikaNET.Core.Models.AssemblyProfile
+{
+  .field private System.String <FilePath>k__BackingField
+  .field private System.String <FileName>k__BackingField
+  .field private System.String <FileExtension>k__BackingField
+  .field private System.Int64 <FileSizeBytes>k__BackingField
+  .field private System.String <FileSizeDisplay>k__BackingField
+  .field private System.String <AssemblyName>k__BackingField
+  .field private System.String <RuntimeDisplay>k__BackingField
+  .field private System.Boolean <HasSdkReference>k__BackingField
+  .field private System.Int32 <TypeCount>k__BackingField
+  .field private System.Int32 <MethodCount>k__BackingField
+  .field private System.Collections.Generic.IReadOnlyList`1<RikaNET.Core.Models.NamespaceItem> <Namespaces>k__BackingField
+
+  .method public System.String get_FilePath()  // Token: 0x0600001D
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.AssemblyProfile::<FilePath>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_FilePath(System.String value)  // Token: 0x0600001E
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.AssemblyProfile::<FilePath>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.String get_FileName()  // Token: 0x0600001F
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.AssemblyProfile::<FileName>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_FileName(System.String value)  // Token: 0x06000020
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.AssemblyProfile::<FileName>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.String get_FileExtension()  // Token: 0x06000021
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.AssemblyProfile::<FileExtension>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_FileExtension(System.String value)  // Token: 0x06000022
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.AssemblyProfile::<FileExtension>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.Int64 get_FileSizeBytes()  // Token: 0x06000023
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.AssemblyProfile::<FileSizeBytes>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_FileSizeBytes(System.Int64 value)  // Token: 0x06000024
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.AssemblyProfile::<FileSizeBytes>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.String get_FileSizeDisplay()  // Token: 0x06000025
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.AssemblyProfile::<FileSizeDisplay>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_FileSizeDisplay(System.String value)  // Token: 0x06000026
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.AssemblyProfile::<FileSizeDisplay>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.String get_AssemblyName()  // Token: 0x06000027
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.AssemblyProfile::<AssemblyName>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_AssemblyName(System.String value)  // Token: 0x06000028
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.AssemblyProfile::<AssemblyName>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.String get_RuntimeDisplay()  // Token: 0x06000029
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.AssemblyProfile::<RuntimeDisplay>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_RuntimeDisplay(System.String value)  // Token: 0x0600002A
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.AssemblyProfile::<RuntimeDisplay>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.Boolean get_HasSdkReference()  // Token: 0x0600002B
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.AssemblyProfile::<HasSdkReference>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_HasSdkReference(System.Boolean value)  // Token: 0x0600002C
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.AssemblyProfile::<HasSdkReference>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.Int32 get_TypeCount()  // Token: 0x0600002D
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.AssemblyProfile::<TypeCount>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_TypeCount(System.Int32 value)  // Token: 0x0600002E
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.AssemblyProfile::<TypeCount>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.Int32 get_MethodCount()  // Token: 0x0600002F
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.AssemblyProfile::<MethodCount>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_MethodCount(System.Int32 value)  // Token: 0x06000030
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.AssemblyProfile::<MethodCount>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.Collections.Generic.IReadOnlyList`1<RikaNET.Core.Models.NamespaceItem> get_Namespaces()  // Token: 0x06000031
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.AssemblyProfile::<Namespaces>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_Namespaces(System.Collections.Generic.IReadOnlyList`1<RikaNET.Core.Models.NamespaceItem> value)  // Token: 0x06000032
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.AssemblyProfile::<Namespaces>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.Void .ctor()  // Token: 0x06000033
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: call System.Object::.ctor
+    IL_0006: ret
+  } // end method
+
+} // end class
+
+// ════════════════════════════════════════════════════════
+.class public sealed RikaNET.Core.Models.AuthBootstrapState
+{
+  .field private System.Boolean <IsReady>k__BackingField
+  .field private System.Boolean <RequiresUpdate>k__BackingField
+  .field private System.String <Message>k__BackingField
+  .field private System.String <DownloadUrl>k__BackingField
+  .field private System.String <CachedLicense>k__BackingField
+
+  .method public System.Boolean get_IsReady()  // Token: 0x06000034
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.AuthBootstrapState::<IsReady>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_IsReady(System.Boolean value)  // Token: 0x06000035
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.AuthBootstrapState::<IsReady>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.Boolean get_RequiresUpdate()  // Token: 0x06000036
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.AuthBootstrapState::<RequiresUpdate>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_RequiresUpdate(System.Boolean value)  // Token: 0x06000037
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.AuthBootstrapState::<RequiresUpdate>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.String get_Message()  // Token: 0x06000038
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.AuthBootstrapState::<Message>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_Message(System.String value)  // Token: 0x06000039
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.AuthBootstrapState::<Message>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.String get_DownloadUrl()  // Token: 0x0600003A
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.AuthBootstrapState::<DownloadUrl>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_DownloadUrl(System.String value)  // Token: 0x0600003B
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.AuthBootstrapState::<DownloadUrl>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.String get_CachedLicense()  // Token: 0x0600003C
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.AuthBootstrapState::<CachedLicense>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_CachedLicense(System.String value)  // Token: 0x0600003D
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.AuthBootstrapState::<CachedLicense>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.Void .ctor()  // Token: 0x0600003E
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: call System.Object::.ctor
+    IL_0006: ret
+  } // end method
+
+} // end class
+
+// ════════════════════════════════════════════════════════
+.class public sealed RikaNET.Core.Models.AuthResult
+{
+  .field private System.Boolean <IsSuccess>k__BackingField
+  .field private System.String <ErrorMessage>k__BackingField
+  .field private System.Nullable`1<System.Int32> <RemainingDays>k__BackingField
+  .field private System.String <PlanType>k__BackingField
+
+  .method public System.Boolean get_IsSuccess()  // Token: 0x0600003F
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.AuthResult::<IsSuccess>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_IsSuccess(System.Boolean value)  // Token: 0x06000040
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.AuthResult::<IsSuccess>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.String get_ErrorMessage()  // Token: 0x06000041
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.AuthResult::<ErrorMessage>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_ErrorMessage(System.String value)  // Token: 0x06000042
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.AuthResult::<ErrorMessage>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.Nullable`1<System.Int32> get_RemainingDays()  // Token: 0x06000043
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.AuthResult::<RemainingDays>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_RemainingDays(System.Nullable`1<System.Int32> value)  // Token: 0x06000044
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.AuthResult::<RemainingDays>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.String get_PlanType()  // Token: 0x06000045
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.AuthResult::<PlanType>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_PlanType(System.String value)  // Token: 0x06000046
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.AuthResult::<PlanType>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.Void .ctor()  // Token: 0x06000047
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: call System.Object::.ctor
+    IL_0006: ret
+  } // end method
+
+} // end class
+
+// ════════════════════════════════════════════════════════
+.class public sealed RikaNET.Core.Models.MethodItem
+{
+  .field private System.Int32 <Token>k__BackingField
+  .field private System.String <Name>k__BackingField
+  .field private System.String <Signature>k__BackingField
+  .field private System.String <TypeFullName>k__BackingField
+  .field private System.Boolean <IsSelected>k__BackingField
+  .field private System.Boolean <IsPreselected>k__BackingField
+
+  .method public System.Int32 get_Token()  // Token: 0x06000048
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.MethodItem::<Token>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_Token(System.Int32 value)  // Token: 0x06000049
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.MethodItem::<Token>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.String get_Name()  // Token: 0x0600004A
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.MethodItem::<Name>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_Name(System.String value)  // Token: 0x0600004B
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.MethodItem::<Name>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.String get_Signature()  // Token: 0x0600004C
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.MethodItem::<Signature>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_Signature(System.String value)  // Token: 0x0600004D
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.MethodItem::<Signature>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.String get_TypeFullName()  // Token: 0x0600004E
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.MethodItem::<TypeFullName>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_TypeFullName(System.String value)  // Token: 0x0600004F
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.MethodItem::<TypeFullName>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.Boolean get_IsSelected()  // Token: 0x06000050
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.MethodItem::<IsSelected>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void set_IsSelected(System.Boolean value)  // Token: 0x06000051
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.MethodItem::<IsSelected>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.Boolean get_IsPreselected()  // Token: 0x06000052
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.MethodItem::<IsPreselected>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_IsPreselected(System.Boolean value)  // Token: 0x06000053
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.MethodItem::<IsPreselected>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.Void .ctor()  // Token: 0x06000054
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: call System.Object::.ctor
+    IL_0006: ret
+  } // end method
+
+} // end class
+
+// ════════════════════════════════════════════════════════
+.class public sealed RikaNET.Core.Models.NamespaceItem
+{
+  .field private System.String <Name>k__BackingField
+  .field private System.Collections.Generic.IReadOnlyList`1<RikaNET.Core.Models.TypeItem> <Types>k__BackingField
+
+  .method public System.String get_Name()  // Token: 0x06000055
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.NamespaceItem::<Name>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_Name(System.String value)  // Token: 0x06000056
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.NamespaceItem::<Name>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.Collections.Generic.IReadOnlyList`1<RikaNET.Core.Models.TypeItem> get_Types()  // Token: 0x06000057
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.NamespaceItem::<Types>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_Types(System.Collections.Generic.IReadOnlyList`1<RikaNET.Core.Models.TypeItem> value)  // Token: 0x06000058
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.NamespaceItem::<Types>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.Void .ctor()  // Token: 0x06000059
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: call System.Object::.ctor
+    IL_0006: ret
+  } // end method
+
+} // end class
+
+// ════════════════════════════════════════════════════════
+.class public sealed RikaNET.Core.Models.ProtectionFeature
+{
+  .field public System.Int32 value__
+  .field public static RikaNET.Core.Models.ProtectionFeature StringEncryption
+  .field public static RikaNET.Core.Models.ProtectionFeature AntiTamper
+  .field public static RikaNET.Core.Models.ProtectionFeature ControlFlowObfuscation
+  .field public static RikaNET.Core.Models.ProtectionFeature SymbolRenaming
+  .field public static RikaNET.Core.Models.ProtectionFeature CodeVirtualization
+  .field public static RikaNET.Core.Models.ProtectionFeature LibraryMode
+  .field public static RikaNET.Core.Models.ProtectionFeature ResourceProtection
+  .field public static RikaNET.Core.Models.ProtectionFeature ReferenceProxy
+  .field public static RikaNET.Core.Models.ProtectionFeature AntiVm
+
+} // end class
+
+// ════════════════════════════════════════════════════════
+.class public sealed RikaNET.Core.Models.ProtectionOptions
+{
+  .field private System.Boolean <StringEncryption>k__BackingField
+  .field private System.Boolean <AntiTamper>k__BackingField
+  .field private RikaNET.Core.Models.AntiTamperMode <AntiTamperMode>k__BackingField
+  .field private System.Boolean <ControlFlowObfuscation>k__BackingField
+  .field private System.Boolean <SymbolRenaming>k__BackingField
+  .field private System.Boolean <CodeVirtualization>k__BackingField
+  .field private System.Boolean <LibraryMode>k__BackingField
+  .field private System.Boolean <ResourceProtection>k__BackingField
+  .field private System.Boolean <ReferenceProxy>k__BackingField
+  .field private System.Boolean <AntiVm>k__BackingField
+
+  .method public System.Boolean get_StringEncryption()  // Token: 0x0600005A
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.ProtectionOptions::<StringEncryption>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void set_StringEncryption(System.Boolean value)  // Token: 0x0600005B
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.ProtectionOptions::<StringEncryption>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.Boolean get_AntiTamper()  // Token: 0x0600005C
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.ProtectionOptions::<AntiTamper>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void set_AntiTamper(System.Boolean value)  // Token: 0x0600005D
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.ProtectionOptions::<AntiTamper>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public RikaNET.Core.Models.AntiTamperMode get_AntiTamperMode()  // Token: 0x0600005E
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.ProtectionOptions::<AntiTamperMode>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void set_AntiTamperMode(RikaNET.Core.Models.AntiTamperMode value)  // Token: 0x0600005F
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.ProtectionOptions::<AntiTamperMode>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.Boolean get_ControlFlowObfuscation()  // Token: 0x06000060
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.ProtectionOptions::<ControlFlowObfuscation>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void set_ControlFlowObfuscation(System.Boolean value)  // Token: 0x06000061
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.ProtectionOptions::<ControlFlowObfuscation>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.Boolean get_SymbolRenaming()  // Token: 0x06000062
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.ProtectionOptions::<SymbolRenaming>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void set_SymbolRenaming(System.Boolean value)  // Token: 0x06000063
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.ProtectionOptions::<SymbolRenaming>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.Boolean get_CodeVirtualization()  // Token: 0x06000064
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.ProtectionOptions::<CodeVirtualization>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void set_CodeVirtualization(System.Boolean value)  // Token: 0x06000065
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.ProtectionOptions::<CodeVirtualization>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.Boolean get_LibraryMode()  // Token: 0x06000066
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.ProtectionOptions::<LibraryMode>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void set_LibraryMode(System.Boolean value)  // Token: 0x06000067
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.ProtectionOptions::<LibraryMode>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.Boolean get_ResourceProtection()  // Token: 0x06000068
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.ProtectionOptions::<ResourceProtection>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void set_ResourceProtection(System.Boolean value)  // Token: 0x06000069
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.ProtectionOptions::<ResourceProtection>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.Boolean get_ReferenceProxy()  // Token: 0x0600006A
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.ProtectionOptions::<ReferenceProxy>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void set_ReferenceProxy(System.Boolean value)  // Token: 0x0600006B
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.ProtectionOptions::<ReferenceProxy>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.Boolean get_AntiVm()  // Token: 0x0600006C
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.ProtectionOptions::<AntiVm>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void set_AntiVm(System.Boolean value)  // Token: 0x0600006D
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.ProtectionOptions::<AntiVm>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.Boolean get_HasAnyEnabled()  // Token: 0x0600006E
+  {
+    .maxstack 1
+
+    IL_0000: ldarg.0
+    IL_0001: call RikaNET.Core.Models.ProtectionOptions::get_StringEncryption
+    IL_0006: brtrue.s IL_0047
+    IL_0008: ldarg.0
+    IL_0009: call RikaNET.Core.Models.ProtectionOptions::get_AntiTamper
+    IL_000E: brtrue.s IL_0047
+    IL_0010: ldarg.0
+    IL_0011: call RikaNET.Core.Models.ProtectionOptions::get_ControlFlowObfuscation
+    IL_0016: brtrue.s IL_0047
+    IL_0018: ldarg.0
+    IL_0019: call RikaNET.Core.Models.ProtectionOptions::get_SymbolRenaming
+    IL_001E: brtrue.s IL_0047
+    IL_0020: ldarg.0
+    IL_0021: call RikaNET.Core.Models.ProtectionOptions::get_CodeVirtualization
+    IL_0026: brtrue.s IL_0047
+    IL_0028: ldarg.0
+    IL_0029: call RikaNET.Core.Models.ProtectionOptions::get_LibraryMode
+    IL_002E: brtrue.s IL_0047
+    IL_0030: ldarg.0
+    IL_0031: call RikaNET.Core.Models.ProtectionOptions::get_ResourceProtection
+    IL_0036: brtrue.s IL_0047
+    IL_0038: ldarg.0
+    IL_0039: call RikaNET.Core.Models.ProtectionOptions::get_ReferenceProxy
+    IL_003E: brtrue.s IL_0047
+    IL_0040: ldarg.0
+    IL_0041: call RikaNET.Core.Models.ProtectionOptions::get_AntiVm
+    IL_0046: ret
+    IL_0047: ldc.i4.1
+    IL_0048: ret
+  } // end method
+
+  .method public System.Int32 get_SelectedCount()  // Token: 0x0600006F
+  {
+    .maxstack 3
+
+    IL_0000: ldc.i4.0
+    IL_0001: ldarg.0
+    IL_0002: call RikaNET.Core.Models.ProtectionOptions::get_StringEncryption
+    IL_0007: ldc.i4.0
+    IL_0008: cgt.un
+    IL_000A: add
+    IL_000B: ldarg.0
+    IL_000C: call RikaNET.Core.Models.ProtectionOptions::get_AntiTamper
+    IL_0011: ldc.i4.0
+    IL_0012: cgt.un
+    IL_0014: add
+    IL_0015: ldarg.0
+    IL_0016: call RikaNET.Core.Models.ProtectionOptions::get_ControlFlowObfuscation
+    IL_001B: ldc.i4.0
+    IL_001C: cgt.un
+    IL_001E: add
+    IL_001F: ldarg.0
+    IL_0020: call RikaNET.Core.Models.ProtectionOptions::get_SymbolRenaming
+    IL_0025: ldc.i4.0
+    IL_0026: cgt.un
+    IL_0028: add
+    IL_0029: ldarg.0
+    IL_002A: call RikaNET.Core.Models.ProtectionOptions::get_CodeVirtualization
+    IL_002F: ldc.i4.0
+    IL_0030: cgt.un
+    IL_0032: add
+    IL_0033: ldarg.0
+    IL_0034: call RikaNET.Core.Models.ProtectionOptions::get_LibraryMode
+    IL_0039: ldc.i4.0
+    IL_003A: cgt.un
+    IL_003C: add
+    IL_003D: ldarg.0
+    IL_003E: call RikaNET.Core.Models.ProtectionOptions::get_ResourceProtection
+    IL_0043: ldc.i4.0
+    IL_0044: cgt.un
+    IL_0046: add
+    IL_0047: ldarg.0
+    IL_0048: call RikaNET.Core.Models.ProtectionOptions::get_ReferenceProxy
+    IL_004D: ldc.i4.0
+    IL_004E: cgt.un
+    IL_0050: add
+    IL_0051: ldarg.0
+    IL_0052: call RikaNET.Core.Models.ProtectionOptions::get_AntiVm
+    IL_0057: ldc.i4.0
+    IL_0058: cgt.un
+    IL_005A: add
+    IL_005B: ret
+  } // end method
+
+  .method public System.Collections.Generic.IReadOnlyList`1<RikaNET.Core.Models.ProtectionFeature> ToFeatureList()  // Token: 0x06000070
+  {
+    .maxstack 2
+    .locals init (System.Collections.Generic.List`1<RikaNET.Core.Models.ProtectionFeature> V_0)
+
+    IL_0000: newobj System.Collections.Generic.List`1<RikaNET.Core.Models.ProtectionFeature>::.ctor
+    IL_0005: stloc.0
+    IL_0006: ldarg.0
+    IL_0007: call RikaNET.Core.Models.ProtectionOptions::get_StringEncryption
+    IL_000C: brfalse.s IL_0015
+    IL_000E: ldloc.0
+    IL_000F: ldc.i4.0
+    IL_0010: callvirt System.Collections.Generic.List`1<RikaNET.Core.Models.ProtectionFeature>::Add
+    IL_0015: ldarg.0
+    IL_0016: call RikaNET.Core.Models.ProtectionOptions::get_AntiTamper
+    IL_001B: brfalse.s IL_0024
+    IL_001D: ldloc.0
+    IL_001E: ldc.i4.1
+    IL_001F: callvirt System.Collections.Generic.List`1<RikaNET.Core.Models.ProtectionFeature>::Add
+    IL_0024: ldarg.0
+    IL_0025: call RikaNET.Core.Models.ProtectionOptions::get_ControlFlowObfuscation
+    IL_002A: brfalse.s IL_0033
+    IL_002C: ldloc.0
+    IL_002D: ldc.i4.2
+    IL_002E: callvirt System.Collections.Generic.List`1<RikaNET.Core.Models.ProtectionFeature>::Add
+    IL_0033: ldarg.0
+    IL_0034: call RikaNET.Core.Models.ProtectionOptions::get_SymbolRenaming
+    IL_0039: brfalse.s IL_0042
+    IL_003B: ldloc.0
+    IL_003C: ldc.i4.3
+    IL_003D: callvirt System.Collections.Generic.List`1<RikaNET.Core.Models.ProtectionFeature>::Add
+    IL_0042: ldarg.0
+    IL_0043: call RikaNET.Core.Models.ProtectionOptions::get_CodeVirtualization
+    IL_0048: brfalse.s IL_0051
+    IL_004A: ldloc.0
+    IL_004B: ldc.i4.4
+    IL_004C: callvirt System.Collections.Generic.List`1<RikaNET.Core.Models.ProtectionFeature>::Add
+    IL_0051: ldarg.0
+    IL_0052: call RikaNET.Core.Models.ProtectionOptions::get_LibraryMode
+    IL_0057: brfalse.s IL_0060
+    IL_0059: ldloc.0
+    IL_005A: ldc.i4.5
+    IL_005B: callvirt System.Collections.Generic.List`1<RikaNET.Core.Models.ProtectionFeature>::Add
+    IL_0060: ldarg.0
+    IL_0061: call RikaNET.Core.Models.ProtectionOptions::get_ResourceProtection
+    IL_0066: brfalse.s IL_006F
+    IL_0068: ldloc.0
+    IL_0069: ldc.i4.6
+    IL_006A: callvirt System.Collections.Generic.List`1<RikaNET.Core.Models.ProtectionFeature>::Add
+    IL_006F: ldarg.0
+    IL_0070: call RikaNET.Core.Models.ProtectionOptions::get_ReferenceProxy
+    IL_0075: brfalse.s IL_007E
+    IL_0077: ldloc.0
+    IL_0078: ldc.i4.7
+    IL_0079: callvirt System.Collections.Generic.List`1<RikaNET.Core.Models.ProtectionFeature>::Add
+    IL_007E: ldarg.0
+    IL_007F: call RikaNET.Core.Models.ProtectionOptions::get_AntiVm
+    IL_0084: brfalse.s IL_008D
+    IL_0086: ldloc.0
+    IL_0087: ldc.i4.8
+    IL_0088: callvirt System.Collections.Generic.List`1<RikaNET.Core.Models.ProtectionFeature>::Add
+    IL_008D: ldloc.0
+    IL_008E: ret
+  } // end method
+
+  .method public System.Void .ctor()  // Token: 0x06000071
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: call System.Object::.ctor
+    IL_0006: ret
+  } // end method
+
+} // end class
+
+// ════════════════════════════════════════════════════════
+.class public sealed RikaNET.Core.Models.ProtectionProgress
+{
+  .field private System.String <Step>k__BackingField
+  .field private System.Nullable`1<System.Double> <Value>k__BackingField
+
+  .method public System.String get_Step()  // Token: 0x06000072
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.ProtectionProgress::<Step>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_Step(System.String value)  // Token: 0x06000073
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.ProtectionProgress::<Step>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.Nullable`1<System.Double> get_Value()  // Token: 0x06000074
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.ProtectionProgress::<Value>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_Value(System.Nullable`1<System.Double> value)  // Token: 0x06000075
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.ProtectionProgress::<Value>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.Void .ctor()  // Token: 0x06000076
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: call System.Object::.ctor
+    IL_0006: ret
+  } // end method
+
+} // end class
+
+// ════════════════════════════════════════════════════════
+.class public sealed RikaNET.Core.Models.ProtectionRequest
+{
+  .field private System.String <FilePath>k__BackingField
+  .field private System.Byte[] <InputBytes>k__BackingField
+  .field private System.String <License>k__BackingField
+  .field private System.String <FileType>k__BackingField
+  .field private RikaNET.Core.Models.ProtectionOptions <Options>k__BackingField
+
+  .method public System.String get_FilePath()  // Token: 0x06000077
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.ProtectionRequest::<FilePath>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_FilePath(System.String value)  // Token: 0x06000078
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.ProtectionRequest::<FilePath>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.Byte[] get_InputBytes()  // Token: 0x06000079
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.ProtectionRequest::<InputBytes>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_InputBytes(System.Byte[] value)  // Token: 0x0600007A
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.ProtectionRequest::<InputBytes>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.String get_License()  // Token: 0x0600007B
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.ProtectionRequest::<License>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_License(System.String value)  // Token: 0x0600007C
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.ProtectionRequest::<License>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.String get_FileType()  // Token: 0x0600007D
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.ProtectionRequest::<FileType>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_FileType(System.String value)  // Token: 0x0600007E
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.ProtectionRequest::<FileType>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public RikaNET.Core.Models.ProtectionOptions get_Options()  // Token: 0x0600007F
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.ProtectionRequest::<Options>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_Options(RikaNET.Core.Models.ProtectionOptions value)  // Token: 0x06000080
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.ProtectionRequest::<Options>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.Void .ctor()  // Token: 0x06000081
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: call System.Object::.ctor
+    IL_0006: ret
+  } // end method
+
+} // end class
+
+// ════════════════════════════════════════════════════════
+.class public sealed RikaNET.Core.Models.ProtectionResult
+{
+  .field private System.Boolean <IsSuccess>k__BackingField
+  .field private System.String <OutputPath>k__BackingField
+  .field private System.String <ErrorMessage>k__BackingField
+  .field private System.Collections.Generic.IReadOnlyList`1<RikaNET.Core.Models.ProtectionFeature> <AppliedFeatures>k__BackingField
+
+  .method public System.Boolean get_IsSuccess()  // Token: 0x06000082
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.ProtectionResult::<IsSuccess>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_IsSuccess(System.Boolean value)  // Token: 0x06000083
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.ProtectionResult::<IsSuccess>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.String get_OutputPath()  // Token: 0x06000084
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.ProtectionResult::<OutputPath>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_OutputPath(System.String value)  // Token: 0x06000085
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.ProtectionResult::<OutputPath>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.String get_ErrorMessage()  // Token: 0x06000086
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.ProtectionResult::<ErrorMessage>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_ErrorMessage(System.String value)  // Token: 0x06000087
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.ProtectionResult::<ErrorMessage>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.Collections.Generic.IReadOnlyList`1<RikaNET.Core.Models.ProtectionFeature> get_AppliedFeatures()  // Token: 0x06000088
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.ProtectionResult::<AppliedFeatures>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_AppliedFeatures(System.Collections.Generic.IReadOnlyList`1<RikaNET.Core.Models.ProtectionFeature> value)  // Token: 0x06000089
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.ProtectionResult::<AppliedFeatures>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.Void .ctor()  // Token: 0x0600008A
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: call System.Array::Empty
+    IL_0006: stfld RikaNET.Core.Models.ProtectionResult::<AppliedFeatures>k__BackingField
+    IL_000B: ldarg.0
+    IL_000C: call System.Object::.ctor
+    IL_0011: ret
+  } // end method
+
+} // end class
+
+// ════════════════════════════════════════════════════════
+.class public sealed RikaNET.Core.Models.SeverityLevel
+{
+  .field public System.Int32 value__
+  .field public static RikaNET.Core.Models.SeverityLevel Info
+  .field public static RikaNET.Core.Models.SeverityLevel Success
+  .field public static RikaNET.Core.Models.SeverityLevel Warning
+  .field public static RikaNET.Core.Models.SeverityLevel Error
+
+} // end class
+
+// ════════════════════════════════════════════════════════
+.class public sealed RikaNET.Core.Models.ShellSection
+{
+  .field public System.Int32 value__
+  .field public static RikaNET.Core.Models.ShellSection Workspace
+  .field public static RikaNET.Core.Models.ShellSection Methods
+  .field public static RikaNET.Core.Models.ShellSection Settings
+
+} // end class
+
+// ════════════════════════════════════════════════════════
+.class public sealed RikaNET.Core.Models.TypeItem
+{
+  .field private System.String <FullName>k__BackingField
+  .field private System.String <DisplayName>k__BackingField
+  .field private System.Int32 <MethodCount>k__BackingField
+  .field private System.Boolean <IsInterface>k__BackingField
+  .field private System.Boolean <IsValueType>k__BackingField
+  .field private System.Boolean <IsAbstract>k__BackingField
+
+  .method public System.String get_FullName()  // Token: 0x0600008B
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.TypeItem::<FullName>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_FullName(System.String value)  // Token: 0x0600008C
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.TypeItem::<FullName>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.String get_DisplayName()  // Token: 0x0600008D
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.TypeItem::<DisplayName>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_DisplayName(System.String value)  // Token: 0x0600008E
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.TypeItem::<DisplayName>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.Int32 get_MethodCount()  // Token: 0x0600008F
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.TypeItem::<MethodCount>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_MethodCount(System.Int32 value)  // Token: 0x06000090
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.TypeItem::<MethodCount>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.Boolean get_IsInterface()  // Token: 0x06000091
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.TypeItem::<IsInterface>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_IsInterface(System.Boolean value)  // Token: 0x06000092
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.TypeItem::<IsInterface>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.Boolean get_IsValueType()  // Token: 0x06000093
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.TypeItem::<IsValueType>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_IsValueType(System.Boolean value)  // Token: 0x06000094
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.TypeItem::<IsValueType>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.Boolean get_IsAbstract()  // Token: 0x06000095
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldfld RikaNET.Core.Models.TypeItem::<IsAbstract>k__BackingField
+    IL_0006: ret
+  } // end method
+
+  .method public System.Void modreq(System.Runtime.CompilerServices.IsExternalInit) set_IsAbstract(System.Boolean value)  // Token: 0x06000096
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: ldarg.1
+    IL_0002: stfld RikaNET.Core.Models.TypeItem::<IsAbstract>k__BackingField
+    IL_0007: ret
+  } // end method
+
+  .method public System.Void .ctor()  // Token: 0x06000097
+  {
+    .maxstack 8
+
+    IL_0000: ldarg.0
+    IL_0001: call System.Object::.ctor
+    IL_0006: ret
+  } // end method
+
+} // end class
+
+// Total methods: 151
