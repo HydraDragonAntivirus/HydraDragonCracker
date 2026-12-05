@@ -1,0 +1,3 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    KeServiceDescriptorTable

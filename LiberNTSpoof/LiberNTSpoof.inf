@@ -1,0 +1,37 @@
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider=%ProviderName%
+DriverVer=11/30/2026,1.0.0.0
+CatalogFile=LiberNTSpoof.cat
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[Manufacturer]
+%ProviderName%=LibNT,NTamd64
+
+[LibNT.NTamd64]
+%DeviceDesc%=LibNT_Install, ROOT\LibNTSpoof
+
+[LibNT_Install]
+CopyFiles=LibNT_CopyFiles
+
+[LibNT_CopyFiles]
+LiberNTSpoof.sys
+
+[LibNT_Install.Services]
+AddService=LibNTSpoof,%SPSVCINST_ASSOCSERVICE%,LibNT_ServiceInstall
+
+[LibNT_ServiceInstall]
+DisplayName=%ServiceDesc%
+ServiceType=1
+StartType=1
+ErrorControl=1
+ServiceBinary=%12%\LiberNTSpoof.sys
+
+[Strings]
+ProviderName="LiberNT Spoof"
+DeviceDesc="LiberNT Spoof Filter"
+ServiceDesc="LiberNT Spoof"
