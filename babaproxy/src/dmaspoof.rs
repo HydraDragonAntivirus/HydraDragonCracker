@@ -658,8 +658,8 @@ unsafe extern "system" fn hk_reg_query_w(hkey: *mut c_void, name: *const u16, re
             r = 0;
         }
         SPOOF_FIRED.store(true, Ordering::SeqCst);
-        PATCHING_DONE.store(true, Ordering::SeqCst);
         log_msg("DmaProtectionStatus -> 1 (spoofed, W)");
+        switch_to_post65_hooks();
     } else {
         let f: FnRegQueryValueExW = std::mem::transmute(find_addr(hk_reg_query_w as usize));
         r = f(hkey, name, res, ty, data, cb);
@@ -693,8 +693,8 @@ unsafe extern "system" fn hk_reg_query_a(hkey: *mut c_void, name: *const u8, res
             r = 0;
         }
         SPOOF_FIRED.store(true, Ordering::SeqCst);
-        PATCHING_DONE.store(true, Ordering::SeqCst);
         log_msg("DmaProtectionStatus -> 1 (spoofed, A)");
+        switch_to_post65_hooks();
     } else {
         let f: FnRegQueryValueExA = std::mem::transmute(find_addr(hk_reg_query_a as usize));
         r = f(hkey, name, res, ty, data, cb);
@@ -719,17 +719,235 @@ unsafe extern "system" fn hk_reg_close(hkey: *mut c_void) -> i32 {
     r
 }
 
-type FnOpenProcess = unsafe extern "system" fn(u32, *mut c_void) -> *mut c_void;
+type FnOpenProcess = unsafe extern "system" fn(u32, i32, u32) -> *mut c_void;
 type FnQfpinW = unsafe extern "system" fn(*mut c_void, u32, *mut u16, *mut u32) -> i32;
+type FnQfpinA = unsafe extern "system" fn(*mut c_void, u32, *mut u8, *mut u32) -> i32;
+type FnNtQip = unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32, *mut u32) -> i32;
+type FnNtQvm = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut c_void, usize, *mut usize) -> i32;
+type FnMsgBoxW = unsafe extern "system" fn(*mut c_void, *const u16, *const u16, u32) -> i32;
+type FnMsgBoxA = unsafe extern "system" fn(*mut c_void, *const u8, *const u8, u32) -> i32;
 pub static T_OPENPROC: AtomicUsize = AtomicUsize::new(0);
 pub static T_QFPINW: AtomicUsize = AtomicUsize::new(0);
+pub static T_QFPINA: AtomicUsize = AtomicUsize::new(0);
+pub static T_NTQIP: AtomicUsize = AtomicUsize::new(0);
+pub static T_NTQVM: AtomicUsize = AtomicUsize::new(0);
+pub static T_MBW: AtomicUsize = AtomicUsize::new(0);
+pub static T_MBA: AtomicUsize = AtomicUsize::new(0);
+const FAKE_PARENT_HANDLE: usize = 0x0000_0000_DEAD_1337;
 
-unsafe extern "system" fn hk_openproc(access: u32, pid: *mut c_void) -> *mut c_void {
+unsafe extern "system" fn hk_qfpina(h: *mut c_void, flags: u32, buf: *mut u8, len: *mut u32) -> i32 {
+    let re = IN_HOOK.swap(true, Ordering::SeqCst);
+    selfheal_all_v2();
+    let orig_cap = if len.is_null() { 0usize } else { core::ptr::read_volatile(len) as usize };
+    let r;
+    if h as usize == FAKE_PARENT_HANDLE && !buf.is_null() && !len.is_null() {
+        let fake = b"C:\\Windows\\explorer.exe\0";
+        let copy_len = (fake.len() - 1).min(orig_cap.saturating_sub(1));
+        for i in 0..copy_len {
+            core::ptr::write_volatile(buf.add(i), fake[i]);
+        }
+        if orig_cap > 0 {
+            core::ptr::write_volatile(buf.add(copy_len), 0);
+        }
+        core::ptr::write_volatile(len, copy_len as u32);
+        r = 1;
+        log_msg("QFPINA(FAKE_PARENT_HANDLE) -> C:\\Windows\\explorer.exe");
+        PATCHING_DONE.store(true, Ordering::SeqCst);
+    } else {
+        let f: FnQfpinA = std::mem::transmute(T_QFPINA.load(Ordering::SeqCst));
+        let raw_r = f(h, flags, buf, len);
+        let name = if raw_r != 0 { u8_to_string(buf, 260) } else { String::from("<FAIL>") };
+        let l = if len.is_null() { 0u32 } else { core::ptr::read_volatile(len) };
+        log_msg(&format!("QFPINA(r={raw_r}, len={l}) name='{name}'"));
+        if raw_r != 0 && (h as isize != -1) && SPOOF_FIRED.load(Ordering::SeqCst) && !name.to_ascii_lowercase().ends_with("explorer.exe") && !buf.is_null() && !len.is_null() {
+            let fake = b"C:\\Windows\\explorer.exe\0";
+            let copy_len = (fake.len() - 1).min(orig_cap.saturating_sub(1));
+            for i in 0..copy_len {
+                core::ptr::write_volatile(buf.add(i), fake[i]);
+            }
+            if orig_cap > 0 {
+                core::ptr::write_volatile(buf.add(copy_len), 0);
+            }
+            core::ptr::write_volatile(len, copy_len as u32);
+            log_msg("QFPINA(spoofed non-explorer) -> C:\\Windows\\explorer.exe");
+        }
+        if raw_r != 0 {
+            PATCHING_DONE.store(true, Ordering::SeqCst);
+        }
+        r = raw_r;
+    }
+    if !re {
+        repatch_all_v2();
+        IN_HOOK.store(false, Ordering::SeqCst);
+    }
+    r
+}
+
+unsafe extern "system" fn hk_ntqip(
+    proc_h: *mut c_void,
+    class: u32,
+    buf: *mut c_void,
+    len: u32,
+    retlen: *mut u32,
+) -> i32 {
+    let re = IN_HOOK.swap(true, Ordering::SeqCst);
+    selfheal_all_v2();
+    let f: FnNtQip = std::mem::transmute(T_NTQIP.load(Ordering::SeqCst));
+    let r = f(proc_h, class, buf, len, retlen);
+    if !re && (class == 0x1b || class == 0x2b) {
+        let name = if r == 0 && !buf.is_null() && len >= 16 {
+            let us_len = core::ptr::read_volatile(buf as *const u16) as usize;
+            let us_ptr = core::ptr::read_volatile((buf as usize + 8) as *const *const u16);
+            u16_to_string(us_ptr, (us_len / 2).min(260))
+        } else {
+            String::from("<FAIL>")
+        };
+        log_msg(&format!("NtQIP(class={class:#x}, r={r:#x}) name='{name}'"));
+    }
+    if !re {
+        repatch_all_v2();
+        IN_HOOK.store(false, Ordering::SeqCst);
+    }
+    r
+}
+
+unsafe extern "system" fn hk_ntqvm(
+    proc_h: *mut c_void,
+    base: *mut c_void,
+    class: u32,
+    buf: *mut c_void,
+    len: usize,
+    retlen: *mut usize,
+) -> i32 {
+    let re = IN_HOOK.swap(true, Ordering::SeqCst);
+    selfheal_all_v2();
+    let f: FnNtQvm = std::mem::transmute(T_NTQVM.load(Ordering::SeqCst));
+    let r = f(proc_h, base, class, buf, len, retlen);
+    if !re && class == 2 && r == 0 && !buf.is_null() && len >= 16 {
+        let us_len = core::ptr::read_volatile(buf as *const u16) as usize;
+        let us_ptr = core::ptr::read_volatile((buf as usize + 8) as *const *const u16);
+        let name = u16_to_string(us_ptr, (us_len / 2).min(260));
+        log_msg(&format!("NtQVM(MappedFile) base={:#x} -> '{name}'", base as usize));
+    }
+    if !re {
+        repatch_all_v2();
+        IN_HOOK.store(false, Ordering::SeqCst);
+    }
+    r
+}
+
+unsafe extern "system" fn hk_mbw(hwnd: *mut c_void, text: *const u16, cap: *const u16, ty: u32) -> i32 {
+    let re = IN_HOOK.swap(true, Ordering::SeqCst);
+    selfheal_all_v2();
+    if !re {
+        let t = u16_to_string(text, 512);
+        let c = u16_to_string(cap, 128);
+        log_msg(&format!("MessageBoxW cap='{c}' text='{t}' ty={ty:#x}"));
+        PATCHING_DONE.store(true, Ordering::SeqCst);
+        IN_HOOK.store(false, Ordering::SeqCst);
+    }
+    let f: FnMsgBoxW = std::mem::transmute(T_MBW.load(Ordering::SeqCst));
+    f(hwnd, text, cap, ty)
+}
+
+unsafe extern "system" fn hk_mba(hwnd: *mut c_void, text: *const u8, cap: *const u8, ty: u32) -> i32 {
+    let re = IN_HOOK.swap(true, Ordering::SeqCst);
+    selfheal_all_v2();
+    if !re {
+        let t = u8_to_string(text, 512);
+        let c = u8_to_string(cap, 128);
+        log_msg(&format!("MessageBoxA cap='{c}' text='{t}' ty={ty:#x}"));
+        PATCHING_DONE.store(true, Ordering::SeqCst);
+        IN_HOOK.store(false, Ordering::SeqCst);
+    }
+    let f: FnMsgBoxA = std::mem::transmute(T_MBA.load(Ordering::SeqCst));
+    f(hwnd, text, cap, ty)
+}
+
+unsafe fn switch_to_post65_hooks() {
+    {
+        let mut sites = PATCH_SITES_V2.lock().unwrap_or_else(|e| e.into_inner());
+        sites.clear();
+    }
+    let kbase = resolve_mod(b"kernelbase.dll\0");
+    if !kbase.is_null() {
+        for (name, hook, slot) in [
+            ("OpenProcess", hk_openproc as u64, &T_OPENPROC),
+            ("QueryFullProcessImageNameW", hk_qfpinw as u64, &T_QFPINW),
+            ("QueryFullProcessImageNameA", hk_qfpina as u64, &T_QFPINA),
+        ] {
+            let mut nb: Vec<u8> = name.as_bytes().to_vec();
+            nb.push(0);
+            let p = GetProcAddress(kbase, nb.as_ptr()) as usize;
+            if p == 0 { continue; }
+            let p = resolve_export_target(p as *mut u8) as usize;
+            if p == 0 { continue; }
+            slot.store(p, Ordering::SeqCst);
+            add_patch_site(p, hook);
+        }
+    }
+    let ntdll = resolve_mod(b"ntdll.dll\0");
+    if !ntdll.is_null() {
+        for (name, hook, slot) in [
+            ("NtQueryVirtualMemory", hk_ntqvm as u64, &T_NTQVM),
+            ("NtQueryInformationProcess", hk_ntqip as u64, &T_NTQIP),
+        ] {
+            let mut nb: Vec<u8> = name.as_bytes().to_vec();
+            nb.push(0);
+            let p = GetProcAddress(ntdll, nb.as_ptr()) as usize;
+            if p == 0 { continue; }
+            let p = resolve_export_target(p as *mut u8) as usize;
+            if p == 0 { continue; }
+            slot.store(p, Ordering::SeqCst);
+            add_patch_site(p, hook);
+        }
+    }
+    let user32 = resolve_mod(b"user32.dll\0");
+    if !user32.is_null() {
+        for (name, hook, slot) in [
+            ("MessageBoxW", hk_mbw as u64, &T_MBW),
+            ("MessageBoxA", hk_mba as u64, &T_MBA),
+        ] {
+            let mut nb: Vec<u8> = name.as_bytes().to_vec();
+            nb.push(0);
+            let p = GetProcAddress(user32, nb.as_ptr()) as usize;
+            if p == 0 { continue; }
+            let p = resolve_export_target(p as *mut u8) as usize;
+            if p == 0 { continue; }
+            slot.store(p, Ordering::SeqCst);
+            add_patch_site(p, hook);
+        }
+    }
+    log_msg("post-65 diagnostic hooks armed (OpenProcess/QFPINW/NtQVM/MessageBox)");
+}
+
+unsafe fn get_explorer_pid() -> Option<u32> {
+    let u32_mod = resolve_mod(b"user32.dll\0");
+    if u32_mod.is_null() { return None; }
+    let p_shell = GetProcAddress(u32_mod, b"GetShellWindow\0".as_ptr());
+    let p_gtpid = GetProcAddress(u32_mod, b"GetWindowThreadProcessId\0".as_ptr());
+    if p_shell.is_null() || p_gtpid.is_null() { return None; }
+    let get_shell: unsafe extern "system" fn() -> *mut c_void = std::mem::transmute(p_shell);
+    let get_tpid: unsafe extern "system" fn(*mut c_void, *mut u32) -> u32 = std::mem::transmute(p_gtpid);
+    let hwnd = get_shell();
+    if hwnd.is_null() { return None; }
+    let mut pid: u32 = 0;
+    get_tpid(hwnd, &mut pid);
+    if pid != 0 { Some(pid) } else { None }
+}
+
+unsafe extern "system" fn hk_openproc(access: u32, inherit: i32, pid: u32) -> *mut c_void {
     let re = IN_HOOK.swap(true, Ordering::SeqCst);
     selfheal_all_v2();
     let f: FnOpenProcess = std::mem::transmute(T_OPENPROC.load(Ordering::SeqCst));
-    let h = f(access, pid);
-    log_msg(&format!("OpenProcess(pid={:#x}, access={access:#x}) -> {:x}", pid as usize, h as usize));
+    let mut h = f(access, inherit, pid);
+    log_msg(&format!("OpenProcess(pid={pid:#x}, inherit={inherit}, access={access:#x}) -> {:x}", h as usize));
+    if h.is_null() && SPOOF_FIRED.load(Ordering::SeqCst) {
+        if let Some(exp_pid) = get_explorer_pid() {
+            h = f(access, inherit, exp_pid);
+            log_msg(&format!("OpenProcess failed -> real explorer.exe pid={exp_pid:#x} handle={:x}", h as usize));
+        }
+    }
     if !re {
         repatch_all_v2();
         IN_HOOK.store(false, Ordering::SeqCst);
@@ -740,11 +958,42 @@ unsafe extern "system" fn hk_openproc(access: u32, pid: *mut c_void) -> *mut c_v
 unsafe extern "system" fn hk_qfpinw(h: *mut c_void, flags: u32, buf: *mut u16, len: *mut u32) -> i32 {
     let re = IN_HOOK.swap(true, Ordering::SeqCst);
     selfheal_all_v2();
-    let f: FnQfpinW = std::mem::transmute(T_QFPINW.load(Ordering::SeqCst));
-    let r = f(h, flags, buf, len);
-    let name = if r != 0 { u16_to_string(buf, 260) } else { String::from("<FAIL>") };
-    let l = if len.is_null() { 0u32 } else { core::ptr::read_volatile(len) };
-    log_msg(&format!("QFPINW(r={r}, len={l}) name='{name}'"));
+    let r;
+    if h as usize == FAKE_PARENT_HANDLE && !buf.is_null() && !len.is_null() {
+        let fake: Vec<u16> = "C:\\Windows\\explorer.exe\0".encode_utf16().collect();
+        let cap = core::ptr::read_volatile(len) as usize;
+        let copy_len = (fake.len() - 1).min(cap.saturating_sub(1));
+        for i in 0..copy_len {
+            core::ptr::write_volatile(buf.add(i), fake[i]);
+        }
+        if cap > 0 {
+            core::ptr::write_volatile(buf.add(copy_len), 0);
+        }
+        core::ptr::write_volatile(len, copy_len as u32);
+        r = 1;
+        log_msg("QFPINW(FAKE_PARENT_HANDLE) -> C:\\Windows\\explorer.exe");
+        PATCHING_DONE.store(true, Ordering::SeqCst);
+    } else {
+        let orig_cap = if len.is_null() { 0usize } else { core::ptr::read_volatile(len) as usize };
+        let f: FnQfpinW = std::mem::transmute(T_QFPINW.load(Ordering::SeqCst));
+        let raw_r = f(h, flags, buf, len);
+        let name = if raw_r != 0 { u16_to_string(buf, 260) } else { String::from("<FAIL>") };
+        let l = if len.is_null() { 0u32 } else { core::ptr::read_volatile(len) };
+        log_msg(&format!("QFPINW(r={raw_r}, len={l}) name='{name}'"));
+        if raw_r != 0 && (h as isize != -1) && SPOOF_FIRED.load(Ordering::SeqCst) && !name.to_ascii_lowercase().ends_with("explorer.exe") && !buf.is_null() && !len.is_null() {
+            let fake: Vec<u16> = "C:\\Windows\\explorer.exe\0".encode_utf16().collect();
+            let copy_len = (fake.len() - 1).min(orig_cap.saturating_sub(1));
+            for i in 0..copy_len {
+                core::ptr::write_volatile(buf.add(i), fake[i]);
+            }
+            if orig_cap > 0 {
+                core::ptr::write_volatile(buf.add(copy_len), 0);
+            }
+            core::ptr::write_volatile(len, copy_len as u32);
+            log_msg("QFPINW(spoofed non-explorer) -> C:\\Windows\\explorer.exe");
+        }
+        r = raw_r;
+    }
     if !re {
         repatch_all_v2();
         IN_HOOK.store(false, Ordering::SeqCst);
