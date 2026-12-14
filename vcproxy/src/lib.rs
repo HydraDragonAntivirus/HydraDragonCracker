@@ -6,6 +6,8 @@ use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
+static VM_HIT_CNT: AtomicUsize = AtomicUsize::new(0);
+
 const LOG_PATH: &str = r"C:\Users\semae\AppData\Local\Temp\oc\hijack\run41\trace.log";
 const SNAP_PATH: &str = r"C:\Users\semae\AppData\Local\Temp\oc\hijack\run41\snap.bin";
 
@@ -80,6 +82,24 @@ static mut GUESS_POS: usize = 0;
 
 static mut O_GPA: usize = 0;
 static mut O_VP: usize = 0;
+static mut O_GCPID: usize = 0;
+static mut O_CREATEFILEA: usize = 0;
+static mut O_GETFILEATTRSA: usize = 0;
+static mut O_FINDWINDOWA: usize = 0;
+static mut O_OPENMUTEXA: usize = 0;
+static mut O_SNAPSHOT: usize = 0;
+static mut O_P32FIRST: usize = 0;
+static mut O_P32NEXT: usize = 0;
+static mut O_M32FIRST: usize = 0;
+static mut O_M32NEXT: usize = 0;
+static mut O_NTQSI: usize = 0;
+static mut O_ENUMPROCS: usize = 0;
+static mut O_OPENPROC: usize = 0;
+static mut O_QFPIN: usize = 0;
+static mut O_CLOSEHANDLE: usize = 0;
+static mut O_QFPINA: usize = 0;
+static mut O_GPIFA: usize = 0;
+static mut O_GPIFW: usize = 0;
 static mut O_EXIT: usize = 0;
 static mut O_TERM: usize = 0;
 
@@ -339,6 +359,10 @@ unsafe fn first_exe_caller_rva() -> Option<usize> {
         break;
     }
     None
+}
+
+fn u16_at(addr: usize) -> u16 {
+    unsafe { *(addr as *const u16) }
 }
 
 fn u32_at(addr: usize) -> u32 {
@@ -839,6 +863,26 @@ extern "system" fn hk_bcrypt_gen_random(
 // Kernel32 / User32 / CRT hooks
 // =========================================================================
 
+extern "system" fn hk_winverifytrust(
+    _hwnd: *mut c_void,
+    _pgaction: *mut c_void,
+    _pwvt: *mut c_void,
+) -> i32 {
+    // Return S_OK (verified) so the packer's signature check accepts our
+    // unsigned proxy vcruntime140.dll.
+    unsafe {
+        if TRACE_ACTIVE.load(Ordering::Relaxed) {
+            if let Some(_g) = HookGuard::enter() {
+                log(&format!(
+                    "HIT WinVerifyTrust(hwnd={:?}) -> 0 (spoofed trusted)",
+                    _hwnd
+                ));
+            }
+        }
+    }
+    0
+}
+
 extern "system" fn hk_gpa(h: *mut c_void, name: *const u8) -> *mut c_void {
     unsafe {
         let f: extern "system" fn(*mut c_void, *const u8) -> *mut c_void =
@@ -848,6 +892,14 @@ extern "system" fn hk_gpa(h: *mut c_void, name: *const u8) -> *mut c_void {
         }
         let r = f(h, name);
         let raw = cstr_bytes(name, 96);
+        if raw == b"WinVerifyTrust" {
+            if TRACE_ACTIVE.load(Ordering::Relaxed) {
+                if let Some(_g) = HookGuard::enter() {
+                    log("HIT GetProcAddress(\"WinVerifyTrust\") -> spoofed stub");
+                }
+            }
+            return hk_winverifytrust as *mut c_void;
+        }
         if raw == b"NtSetDebugFilterState"
             && TRACE_ACTIVE.load(Ordering::Relaxed)
             && (win_tid() as usize) == ENTER_TID.load(Ordering::Relaxed)
@@ -971,6 +1023,515 @@ extern "system" fn hk_gpa(h: *mut c_void, name: *const u8) -> *mut c_void {
     }
 }
 
+extern "system" fn hk_gcpid(rcx: usize, rdx: usize) -> u32 {
+    unsafe {
+        let f: extern "system" fn() -> u32 = std::mem::transmute(O_GCPID);
+        let pid = f();
+        if TRACE_ACTIVE.load(Ordering::Relaxed) {
+            let base = EXE_BASE.load(Ordering::Relaxed);
+            if base != 0 && rdx >= base + 0x1b000 && rdx < base + 0x1d000 {
+                let n = VM_HIT_CNT.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 300 {
+                    if let Some(_g) = HookGuard::enter() {
+                        log(&format!(
+                            "VM#{n:04} handler=+{:#x} rcx={rcx:#x}",
+                            rdx - base
+                        ));
+                    }
+                }
+            }
+        }
+        pid
+    }
+}
+
+extern "system" fn hk_createfilea(
+    name: *const u8,
+    access: u32,
+    share: u32,
+    sa: *mut c_void,
+    disp: u32,
+    flags: u32,
+    tmpl: *mut c_void,
+) -> isize {
+    unsafe {
+        let f: extern "system" fn(*const u8, u32, u32, *mut c_void, u32, u32, *mut c_void) -> isize =
+            std::mem::transmute(O_CREATEFILEA);
+        let h = f(name, access, share, sa, disp, flags, tmpl);
+        if TRACE_ACTIVE.load(Ordering::Relaxed) && h != -1 && h != 0 {
+            if let Some(_g) = HookGuard::enter() {
+                log(&format!("HIT CreateFileA(\"{}\") -> {h:#x}", safe_cstr(name, 260)));
+            }
+        }
+        h
+    }
+}
+
+extern "system" fn hk_getfileattrsa(name: *const u8) -> u32 {
+    unsafe {
+        let f: extern "system" fn(*const u8) -> u32 = std::mem::transmute(O_GETFILEATTRSA);
+        let r = f(name);
+        if TRACE_ACTIVE.load(Ordering::Relaxed) && r != 0xffff_ffff {
+            if let Some(_g) = HookGuard::enter() {
+                log(&format!("HIT GetFileAttributesA(\"{}\") -> {r:#x}", safe_cstr(name, 260)));
+            }
+        }
+        r
+    }
+}
+
+extern "system" fn hk_findwindowa(cls: *const u8, wnd: *const u8) -> usize {
+    unsafe {
+        let f: extern "system" fn(*const u8, *const u8) -> usize = std::mem::transmute(O_FINDWINDOWA);
+        let h = f(cls, wnd);
+        if TRACE_ACTIVE.load(Ordering::Relaxed) && h != 0 {
+            if let Some(_g) = HookGuard::enter() {
+                log(&format!(
+                    "HIT FindWindowA(cls=\"{}\", wnd=\"{}\") -> {h:#x}",
+                    safe_cstr(cls, 128),
+                    safe_cstr(wnd, 128)
+                ));
+            }
+        }
+        h
+    }
+}
+
+extern "system" fn hk_openmutexa(access: u32, inherit: i32, name: *const u8) -> usize {
+    unsafe {
+        let f: extern "system" fn(u32, i32, *const u8) -> usize = std::mem::transmute(O_OPENMUTEXA);
+        let h = f(access, inherit, name);
+        if TRACE_ACTIVE.load(Ordering::Relaxed) && h != 0 {
+            if let Some(_g) = HookGuard::enter() {
+                log(&format!("HIT OpenMutexA(\"{}\") -> {h:#x}", safe_cstr(name, 128)));
+            }
+        }
+        h
+    }
+}
+
+const HIDES_PROCS: &[&str] = &[
+    "msedgewebview2.exe", "msedge.exe", "chrome.exe", "firefox.exe",
+    "opera.exe", "brave.exe", "vivaldi.exe", "wireshark.exe",
+    "x64dbg.exe", "x32dbg.exe", "ida64.exe", "ida.exe", "ghidra.exe",
+    "procmon64.exe", "procmon.exe", "procexp64.exe", "procexp.exe",
+    "httpdebugger.exe", "fiddler.exe", "dnspy.exe", "pestudio.exe",
+    "httpdebuggerui.exe", "cheatengine.exe", "de4dot.exe", "die.exe",
+];
+
+unsafe fn p32_exe_name(ent: usize, is_wide: bool) -> String {
+    // PROCESSENTRY32 / PROCESSENTRY32W: szExeFile at offset 0x2C.
+    let p = ent + 0x2C;
+    if is_wide {
+        let mut w: Vec<u16> = Vec::new();
+        let mut i = 0usize;
+        while i < 260 {
+            let c = u16_at((p + i * 2) as usize);
+            if c == 0 { break; }
+            w.push(c);
+            i += 1;
+        }
+        String::from_utf16_lossy(&w)
+    } else {
+        let mut s = Vec::new();
+        let mut i = 0usize;
+        while i < 260 {
+            let b = std::ptr::read_volatile((p + i) as *const u8);
+            if b == 0 { break; }
+            s.push(b);
+            i += 1;
+        }
+        String::from_utf8_lossy(&s).to_string()
+    }
+}
+
+unsafe fn p32_hidden(ent: usize, is_wide: bool) -> bool {
+    let nm = p32_exe_name(ent, is_wide).to_ascii_lowercase();
+    HIDES_PROCS.iter().any(|h| nm == *h)
+}
+
+extern "system" fn hk_wcsicmp_log(a: *const u16, b: *const u16) -> i32 {
+    unsafe {
+        // passthrough without original (case-insensitive approximation)
+        let mut sa = Vec::new();
+        let mut i = 0usize;
+        while i < 256 {
+            let c = std::ptr::read_volatile(a.add(i));
+            if c == 0 { break; }
+            sa.push(c);
+            i += 1;
+        }
+        let mut sb = Vec::new();
+        let mut i = 0usize;
+        while i < 256 {
+            let c = std::ptr::read_volatile(b.add(i));
+            if c == 0 { break; }
+            sb.push(c);
+            i += 1;
+        }
+        let la = String::from_utf16_lossy(&sa).to_lowercase();
+        let lb = String::from_utf16_lossy(&sb).to_lowercase();
+        if TRACE_ACTIVE.load(Ordering::Relaxed) {
+            if la.contains("edge") || lb.contains("edge") || la.contains("web") || lb.contains("web")
+                || la.contains("explorer") || lb.contains("explorer")
+            {
+                if let Some(_g) = HookGuard::enter() {
+                    log(&format!("WCS-CMP \"{}\" vs \"{}\"", la, lb));
+                }
+            }
+        }
+        if la == lb { 0 } else if la > lb { 1 } else { -1 }
+    }
+}
+
+extern "system" fn hk_snapshot(flags: u32, pid: u32) -> isize {
+    unsafe {
+        if TRACE_ACTIVE.load(Ordering::Relaxed) {
+            if let Some(_g) = HookGuard::enter() {
+                log(&format!("HIT CreateToolhelp32Snapshot(flags={flags:#x}, pid={pid:#x})"));
+            }
+        }
+        let f: extern "system" fn(u32, u32) -> isize = std::mem::transmute(O_SNAPSHOT);
+        f(flags, pid)
+    }
+}
+
+extern "system" fn hk_p32first(h: usize, ent: *mut u8) -> i32 {
+    unsafe {
+        let f: extern "system" fn(usize, *mut u8) -> i32 = std::mem::transmute(O_P32FIRST);
+        let nf: extern "system" fn(usize, *mut u8) -> i32 = std::mem::transmute(O_P32NEXT);
+        let dwsize = std::ptr::read_volatile(ent as *const u32);
+        let is_wide = dwsize > 0x150;
+        let r = f(h, ent);
+        if r == 0 {
+            return r;
+        }
+        if p32_hidden(ent as usize, is_wide) {
+            log("HIT Process32First hid msedgewebview2-like process");
+            return hk_p32next(h, ent);
+        }
+        r
+    }
+}
+
+extern "system" fn hk_p32next(h: usize, ent: *mut u8) -> i32 {
+    unsafe {
+        let f: extern "system" fn(usize, *mut u8) -> i32 = std::mem::transmute(O_P32NEXT);
+        let dwsize = std::ptr::read_volatile(ent as *const u32);
+        let is_wide = dwsize > 0x150;
+        loop {
+            let r = f(h, ent);
+            if r == 0 || !p32_hidden(ent as usize, is_wide) {
+                return r;
+            }
+        }
+    }
+}
+
+unsafe fn m32_spoof_path(ent: usize, is_wide: bool) {
+    // MODULEENTRY32(W): szModule @+0x20, szExePath @+0x120 (A) / +0x220 (W)
+    let name = p32_exe_name(ent, is_wide);
+    let low = name.to_ascii_lowercase();
+    if low.starts_with("vcruntime140") {
+        let path_off = if is_wide { ent + 0x220 } else { ent + 0x120 };
+        let real = r"C:\Windows\System32\VCRUNTIME140.dll";
+        if is_wide {
+            let w: Vec<u16> = real.encode_utf16().chain(std::iter::once(0)).collect();
+            for (i, c) in w.iter().enumerate() {
+                std::ptr::write_volatile((path_off + i * 2) as *mut u16, *c);
+            }
+        } else {
+            let bytes = real.as_bytes();
+            for (i, b) in bytes.iter().enumerate() {
+                std::ptr::write_volatile((path_off + i) as *mut u8, *b);
+            }
+            std::ptr::write_volatile((path_off + bytes.len()) as *mut u8, 0);
+        }
+        log(&format!("Module32 spoofed path for {low} -> System32"));
+    }
+}
+
+extern "system" fn hk_m32first(h: usize, ent: *mut u8) -> i32 {
+    unsafe {
+        let f: extern "system" fn(usize, *mut u8) -> i32 = std::mem::transmute(O_M32FIRST);
+        let dwsize = std::ptr::read_volatile(ent as *const u32);
+        let is_wide = dwsize > 0x300;
+        let r = f(h, ent);
+        if r != 0 {
+            m32_spoof_path(ent as usize, is_wide);
+        }
+        r
+    }
+}
+
+extern "system" fn hk_m32next(h: usize, ent: *mut u8) -> i32 {
+    unsafe {
+        let f: extern "system" fn(usize, *mut u8) -> i32 = std::mem::transmute(O_M32NEXT);
+        let dwsize = std::ptr::read_volatile(ent as *const u32);
+        let is_wide = dwsize > 0x300;
+        loop {
+            let r = f(h, ent);
+            if r == 0 {
+                return r;
+            }
+            m32_spoof_path(ent as usize, is_wide);
+            return r;
+        }
+    }
+}
+
+// NtQuerySystemInformation(SystemProcessInformation=5): SYSTEM_PROCESS_INFORMATION
+// listesinden gizlenecek süreçleri siler. Her giriş: NextEntryOffset@0,
+// ImageName (UNICODE_STRING @+0x40 in x64: LEN@0, MAX@4, BUF@8), exe adı orada.
+const SYS_PROC_INFO_CLASS: u32 = 5;
+
+#[repr(C)]
+struct UnicodeStr {
+    len: u16,
+    max: u16,
+    _pad: u16,
+    buf: *mut u16,
+}
+
+unsafe fn spi_hidden(entry: usize) -> bool {
+    let us = entry + 0x40; // ImageName UNICODE_STRING offset for x64
+    let len = *(us as *const u16) as usize;
+    if len == 0 || len > 520 {
+        return false;
+    }
+    let buf = *((us + 8) as *const *mut u16);
+    if (buf as usize) < 0x10000 {
+        return false;
+    }
+    let w = std::slice::from_raw_parts(buf, len / 2);
+    let nm = String::from_utf16_lossy(w).to_ascii_lowercase();
+    HIDES_PROCS.iter().any(|h| nm == *h)
+}
+
+extern "system" fn hk_qfpina(h: usize, flags: u32, buf: *mut u8, len: u32, retlen: *mut u32) -> i32 {
+    unsafe {
+        let f: extern "system" fn(usize, u32, *mut u8, u32, *mut u32) -> i32 =
+            std::mem::transmute(O_QFPINA);
+        let r = f(h, flags, buf, len, retlen);
+        if r != 0 && !buf.is_null() {
+            let mut i = 0usize;
+            while i < 260 && *buf.add(i) != 0 { i += 1; }
+            let s = String::from_utf8_lossy(std::slice::from_raw_parts(buf, i)).to_string();
+            let low = s.to_ascii_lowercase();
+            let base_nm = std::path::Path::new(&low)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| low.clone());
+            if HIDES_PROCS.iter().any(|hname| base_nm == *hname) {
+                if TRACE_ACTIVE.load(Ordering::Relaxed) {
+                    if let Some(_g) = HookGuard::enter() {
+                        log(&format!("HID QueryFullProcessImageNameA \"{s}\" -> fail"));
+                    }
+                }
+                return 0;
+            }
+        }
+        r
+    }
+}
+
+extern "system" fn hk_gpifa(h: usize, buf: *mut u8, len: u32) -> u32 {
+    unsafe {
+        let f: extern "system" fn(usize, *mut u8, u32) -> u32 = std::mem::transmute(O_GPIFA);
+        let r = f(h, buf, len);
+        if r != 0 && !buf.is_null() {
+            let mut i = 0usize;
+            while i < 260 && *buf.add(i) != 0 { i += 1; }
+            let s = String::from_utf8_lossy(std::slice::from_raw_parts(buf, i)).to_string();
+            let low = s.to_ascii_lowercase();
+            let base_nm = std::path::Path::new(&low)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| low.clone());
+            if HIDES_PROCS.iter().any(|hname| base_nm == *hname) {
+                if TRACE_ACTIVE.load(Ordering::Relaxed) {
+                    if let Some(_g) = HookGuard::enter() {
+                        log(&format!("HID GetProcessImageFileNameA \"{s}\" -> fail"));
+                    }
+                }
+                return 0;
+            }
+        }
+        r
+    }
+}
+
+extern "system" fn hk_gpifw(h: usize, buf: *mut u16, len: u32) -> u32 {
+    unsafe {
+        let f: extern "system" fn(usize, *mut u16, u32) -> u32 = std::mem::transmute(O_GPIFW);
+        let r = f(h, buf, len);
+        if r != 0 && !buf.is_null() {
+            let mut w = Vec::new();
+            let mut i = 0usize;
+            while i < 260 { let c = std::ptr::read_volatile(buf.add(i)); if c == 0 { break; } w.push(c); i += 1; }
+            let s = String::from_utf16_lossy(&w);
+            let low = s.to_ascii_lowercase();
+            let base_nm = std::path::Path::new(&low)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| low.clone());
+            if HIDES_PROCS.iter().any(|hname| base_nm == *hname) {
+                if TRACE_ACTIVE.load(Ordering::Relaxed) {
+                    if let Some(_g) = HookGuard::enter() {
+                        log(&format!("HID GetProcessImageFileNameW \"{s}\" -> fail"));
+                    }
+                }
+                return 0;
+            }
+        }
+        r
+    }
+}
+
+extern "system" fn hk_closehandle_log(h: usize) -> i32 {
+    unsafe {
+        let f: extern "system" fn(usize) -> i32 = std::mem::transmute(O_CLOSEHANDLE);
+        f(h)
+    }
+}
+
+extern "system" fn hk_enumprocs(pids: *mut u32, cb: u32, ret: *mut u32) -> i32 {
+    unsafe {
+        let f: extern "system" fn(*mut u32, u32, *mut u32) -> i32 =
+            std::mem::transmute(O_ENUMPROCS);
+        let r = f(pids, cb, ret);
+        if TRACE_ACTIVE.load(Ordering::Relaxed) {
+            if let Some(_g) = HookGuard::enter() {
+                let n = if ret.is_null() { 0 } else { (*ret as usize) / 4 };
+                log(&format!("HIT EnumProcesses(cb={cb:#x}) -> {r} count={n}"));
+            }
+        }
+        r
+    }
+}
+
+extern "system" fn hk_openproc(access: u32, inherit: i32, pid: u32) -> isize {
+    unsafe {
+        let f: extern "system" fn(u32, i32, u32) -> isize = std::mem::transmute(O_OPENPROC);
+        let h = f(access, inherit, pid);
+        if TRACE_ACTIVE.load(Ordering::Relaxed) && h != 0 {
+            if let Some(_g) = HookGuard::enter() {
+                log(&format!("HIT OpenProcess(pid={pid:#x}, access={access:#x}) -> {h:#x}"));
+            }
+        }
+        h
+    }
+}
+
+extern "system" fn hk_qfpin(h: usize, flags: u32, buf: *mut u16, len: u32, retlen: *mut u32) -> i32 {
+    unsafe {
+        let f: extern "system" fn(usize, u32, *mut u16, u32, *mut u32) -> i32 =
+            std::mem::transmute(O_QFPIN);
+        let r = f(h, flags, buf, len, retlen);
+        if r != 0 && !buf.is_null() {
+            let mut w = Vec::new();
+            let mut i = 0usize;
+            while i < 260 {
+                let c = std::ptr::read_volatile(buf.add(i));
+                if c == 0 { break; }
+                w.push(c);
+                i += 1;
+            }
+            let s = String::from_utf16_lossy(&w);
+            let low = s.to_ascii_lowercase();
+            let base_nm = low.rsplit('\\').next().unwrap_or(&low).to_string();
+            if HIDES_PROCS.iter().any(|hname| base_nm == *hname) {
+                if TRACE_ACTIVE.load(Ordering::Relaxed) {
+                    if let Some(_g) = HookGuard::enter() {
+                        log(&format!("HID QueryFullProcessImageNameW \"{s}\" -> fail"));
+                    }
+                }
+                return 0;
+            }
+        }
+        if TRACE_ACTIVE.load(Ordering::Relaxed) && r != 0 && !buf.is_null() {
+            let mut w = Vec::new();
+            let mut i = 0usize;
+            while i < 260 {
+                let c = std::ptr::read_volatile(buf.add(i));
+                if c == 0 { break; }
+                w.push(c);
+                i += 1;
+            }
+            let s = String::from_utf16_lossy(&w);
+            let low = s.to_ascii_lowercase();
+            if low.contains("edge") || low.contains("web") || low.contains("debug")
+                || low.contains("proc") || low.contains("ida") || low.contains("ghidra")
+                || low.contains("cheat") || low.contains("wireshark") || low.contains("fiddler")
+            {
+                if let Some(_g) = HookGuard::enter() {
+                    log(&format!("HIT QueryFullProcessImageNameW -> \"{s}\""));
+                }
+            }
+        }
+        r
+    }
+}
+
+extern "system" fn hk_ntqsi(
+    handle: *mut c_void,
+    cls: u32,
+    buf: *mut c_void,
+    len: u32,
+    retlen: *mut u32,
+) -> i32 {
+    unsafe {
+        let f: extern "system" fn(*mut c_void, u32, *mut c_void, u32, *mut u32) -> i32 =
+            std::mem::transmute(O_NTQSI);
+        let r = f(handle, cls, buf, len, retlen);
+        if r == 0 && cls == SYS_PROC_INFO_CLASS && !buf.is_null() && TRACE_ACTIVE.load(Ordering::Relaxed) {
+            let mut cur = buf as usize;
+            let end = cur + *retlen as usize;
+            let mut removed = 0usize;
+            let mut prev_next: usize = 0;
+            while cur + 0x50 <= end {
+                let next = *(cur as *const usize);
+                let entry = cur;
+                let is_last = next == 0;
+                if spi_hidden(entry) {
+                    removed += 1;
+                    if is_last {
+                        if prev_next != 0 {
+                            *(prev_next as *mut usize) = 0;
+                            // shrink retlen by walking back isn't trivial; consumers iterate by NextEntryOffset=0
+                            *retlen = (prev_next - buf as usize) as u32;
+                        } else {
+                            // only entry hidden: empty list
+                            *(buf as *mut usize) = 0;
+                            *retlen = 0x10;
+                        }
+                    } else {
+                        // unlink: copy is unsafe mid-iteration; just skip by relinking prev
+                        if prev_next != 0 {
+                            *(prev_next as *mut usize) = next;
+                            cur = prev_next;
+                        } else {
+                            // first entry hidden: move start pointer semantics — copy next over current
+                            std::ptr::copy_nonoverlapping(next as *const u8, entry as *mut u8, next - entry);
+                            cur = entry;
+                            continue;
+                        }
+                    }
+                }
+                if is_last {
+                    break;
+                }
+                prev_next = cur;
+                cur = next;
+            }
+            if removed > 0 {
+                log(&format!("HIT NtQuerySystemInformation hid {removed} process(es)"));
+            }
+        }
+        r
+    }
+}
+
 extern "system" fn hk_virtual_protect(
     addr: *mut c_void,
     size: usize,
@@ -1080,6 +1641,11 @@ extern "system" fn hk_mb(hwnd: *mut c_void, text: *const u8, cap: *const u8, ty:
                 log("TAMPER Code 70 suppressed -> returning IDOK");
                 return 1;
             }
+            if t.contains("is currently open") {
+                TAMPER.store(true, Ordering::SeqCst);
+                log("TAMPER browser-check suppressed -> returning IDOK (exit will be suppressed)");
+                return 1;
+            }
             if AUTO.load(Ordering::SeqCst) {
                 return 1;
             }
@@ -1142,6 +1708,45 @@ extern "system" fn veh(ep: *mut ExceptionPointers) -> i32 {
             return 0;
         }
         let rec = &*rec_ptr;
+        if rec.code != 0x8000_0001
+            && rec.code != 0x8000_0004
+            && rec.code != 0x4001_0006
+            && rec.code != 0x406d1388
+        {
+            if let Some(_g) = HookGuard::enter() {
+                let rip = *((ctx_ptr as usize + 0xf8) as *const usize);
+                let base = EXE_BASE.load(Ordering::Relaxed);
+                let rva = if base != 0 && rip >= base { rip - base } else { rip };
+                log(&format!(
+                    "EXC code={:#010x} rip={rip:#x} (+{rva:#x}) addr={:#x} info0={:#x} info1={:#x}",
+                    rec.code, rec.address as usize, rec.info[0], rec.info[1]
+                ));
+            }
+        }
+        if rec.code == 0xc000_0005 {
+            if let Some(_g) = HookGuard::enter() {
+                let rip = *((ctx_ptr as usize + 0xf8) as *const usize);
+                let base = EXE_BASE.load(Ordering::Relaxed);
+                let rva = if base != 0 && rip >= base { rip - base } else { rip };
+                let code_hex = safe_hex(rip as *const u8, 16, 16);
+                let c = ctx_ptr as usize;
+                let rax = *((c + 0x78) as *const usize);
+                let rcx = *((c + 0x80) as *const usize);
+                let rdx = *((c + 0x88) as *const usize);
+                let rbx = *((c + 0x90) as *const usize);
+                let rsp = *((c + 0x98) as *const usize);
+                let rbp = *((c + 0xa0) as *const usize);
+                let rsi = *((c + 0xa8) as *const usize);
+                let rdi = *((c + 0xb0) as *const usize);
+                let r8  = *((c + 0xb8) as *const usize);
+                let r9  = *((c + 0xc0) as *const usize);
+                let r10 = *((c + 0xc8) as *const usize);
+                let r11 = *((c + 0xd0) as *const usize);
+                log(&format!(
+                    "CRASH rip={rip:#x}(+{rva:#x}) bytes={code_hex}\n  rax={rax:#x} rcx={rcx:#x} rdx={rdx:#x} rbx={rbx:#x}\n  rsp={rsp:#x} rbp={rbp:#x} rsi={rsi:#x} rdi={rdi:#x}\n  r8={r8:#x} r9={r9:#x} r10={r10:#x} r11={r11:#x}"
+                ));
+            }
+        }
         if rec.code != 0x8000_0001 {
             return 0;
         }
@@ -1451,12 +2056,36 @@ unsafe fn init_once() {
 
         AddVectoredExceptionHandler(1, veh as *const () as *mut c_void);
 
+        let min_hooks = std::env::var("VC_MINHOOKS").is_ok();
         O_VP = hook_iat(module, "kernel32.dll", "VirtualProtect", hk_virtual_protect as usize);
-        O_GPA = hook_iat(module, "kernel32.dll", "GetProcAddress", hk_gpa as usize);
+        if !min_hooks {
+            O_GPA = hook_iat(module, "kernel32.dll", "GetProcAddress", hk_gpa as usize);
+            O_GCPID = hook_iat(module, "kernel32.dll", "GetCurrentProcessId", hk_gcpid as usize);
+        }
         O_EXIT = hook_iat(module, "kernel32.dll", "ExitProcess", hk_exit as usize);
         O_TERM = hook_iat(module, "kernel32.dll", "TerminateProcess", hk_term as usize);
 
         O_MB = hook_iat(module, "user32.dll", "MessageBoxA", hk_mb as usize);
+
+        O_SNAPSHOT = hook_iat(module, "kernel32.dll", "CreateToolhelp32Snapshot", hk_snapshot as usize);
+        O_P32FIRST = hook_iat(module, "kernel32.dll", "Process32FirstW", hk_p32first as usize);
+        O_P32NEXT = hook_iat(module, "kernel32.dll", "Process32NextW", hk_p32next as usize);
+        hook_iat(module, "kernel32.dll", "Process32First", hk_p32first as usize);
+        hook_iat(module, "kernel32.dll", "Process32Next", hk_p32next as usize);
+        O_M32FIRST = hook_iat(module, "kernel32.dll", "Module32FirstW", hk_m32first as usize);
+        O_M32NEXT = hook_iat(module, "kernel32.dll", "Module32NextW", hk_m32next as usize);
+        hook_iat(module, "kernel32.dll", "Module32First", hk_m32first as usize);
+        hook_iat(module, "ntdll.dll", "NtQuerySystemInformation", hk_ntqsi as usize);
+        O_ENUMPROCS = hook_iat(module, "kernel32.dll", "EnumProcesses", hk_enumprocs as usize);
+        O_OPENPROC = hook_iat(module, "kernel32.dll", "OpenProcess", hk_openproc as usize);
+        O_QFPIN = hook_iat(module, "kernel32.dll", "QueryFullProcessImageNameW", hk_qfpin as usize);
+        O_CLOSEHANDLE = hook_iat(module, "kernel32.dll", "CloseHandle", hk_closehandle_log as usize);
+        O_QFPINA = hook_iat(module, "kernel32.dll", "QueryFullProcessImageNameA", hk_qfpina as usize);
+        O_GPIFA = hook_iat(module, "kernel32.dll", "GetProcessImageFileNameA", hk_gpifa as usize);
+        O_GPIFW = hook_iat(module, "kernel32.dll", "GetProcessImageFileNameW", hk_gpifw as usize);
+        hook_iat(module, "kernel32.dll", "Module32Next", hk_m32next as usize);
+
+        hook_iat(module, "wintrust.dll", "WinVerifyTrust", hk_winverifytrust as usize);
 
         O_GETCH = hook_iat(
             module,
@@ -1464,24 +2093,28 @@ unsafe fn init_once() {
             "_getch",
             hk_getch as usize,
         );
-        O_STRICMP = hook_iat(
-            module,
-            "api-ms-win-crt-string-l1-1-0.dll",
-            "_stricmp",
-            hk_stricmp as usize,
-        );
-        O_STRNCPY = hook_iat(
-            module,
-            "api-ms-win-crt-string-l1-1-0.dll",
-            "strncpy_s",
-            hk_strncpy_s as usize,
-        );
-        O_STRNCAT = hook_iat(
-            module,
-            "api-ms-win-crt-string-l1-1-0.dll",
-            "strncat_s",
-            hk_strncat_s as usize,
-        );
+        hook_iat(module, "api-ms-win-crt-string-l1-1-0.dll", "_wcsicmp", hk_wcsicmp_log as usize);
+        hook_iat(module, "api-ms-win-crt-string-l1-1-0.dll", "wcscmp", hk_wcsicmp_log as usize);
+        if !min_hooks {
+            O_STRICMP = hook_iat(
+                module,
+                "api-ms-win-crt-string-l1-1-0.dll",
+                "_stricmp",
+                hk_stricmp as usize,
+            );
+            O_STRNCPY = hook_iat(
+                module,
+                "api-ms-win-crt-string-l1-1-0.dll",
+                "strncpy_s",
+                hk_strncpy_s as usize,
+            );
+            O_STRNCAT = hook_iat(
+                module,
+                "api-ms-win-crt-string-l1-1-0.dll",
+                "strncat_s",
+                hk_strncat_s as usize,
+            );
+        }
 
         O_BCRYPT_OPEN_ALG = hook_iat(
             module,
@@ -1556,6 +2189,11 @@ unsafe fn init_once() {
             hk_bcrypt_gen_random as usize,
         );
 
+        O_CREATEFILEA = hook_iat(module, "kernel32.dll", "CreateFileA", hk_createfilea as usize);
+        O_GETFILEATTRSA = hook_iat(module, "kernel32.dll", "GetFileAttributesA", hk_getfileattrsa as usize);
+        O_FINDWINDOWA = hook_iat(module, "user32.dll", "FindWindowA", hk_findwindowa as usize);
+        O_OPENMUTEXA = hook_iat(module, "kernel32.dll", "OpenMutexA", hk_openmutexa as usize);
+
         let mut buf = [0u8; 256];
         let n = GetEnvironmentVariableA(
             b"CRACKME_PW\0".as_ptr(),
@@ -1576,6 +2214,7 @@ unsafe fn init_once() {
     }
 
     IN_HOOK.with(|c| c.set(false));
+    TRACE_ACTIVE.store(true, Ordering::SeqCst);
     INIT_DONE.store(true, Ordering::Release);
 }
 
