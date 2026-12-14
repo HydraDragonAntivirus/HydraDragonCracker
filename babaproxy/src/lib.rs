@@ -98,6 +98,32 @@ static mut O_NTQSI: usize = 0;
 static mut O_ENUMPROCS: usize = 0;
 static mut O_OPENPROC: usize = 0;
 static mut O_QFPIN: usize = 0;
+static HANDLE_PID_MAP: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
+
+const FAKE_EXPLORER_W: &str = "C:\\Windows\\explorer.exe";
+
+fn remember_handle_pid(h: usize, pid: u32) {
+    if h == 0 || pid == 0 {
+        return;
+    }
+    let mut m = HANDLE_PID_MAP.lock().unwrap_or_else(|e| e.into_inner());
+    if !m.iter().any(|&(hh, _)| hh == h) {
+        m.push((h, pid));
+        if m.len() > 64 {
+            m.remove(0);
+        }
+    }
+}
+
+fn pid_for_handle(h: usize) -> u32 {
+    HANDLE_PID_MAP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|&&(hh, _)| hh == h)
+        .map(|&(_, p)| p)
+        .unwrap_or(0)
+}
 static mut O_CLOSEHANDLE: usize = 0;
 static mut O_QFPINA: usize = 0;
 static mut O_GPIFA: usize = 0;
@@ -131,6 +157,7 @@ extern "system" {
     fn GetEnvironmentVariableA(name: *const u8, buf: *mut u8, size: u32) -> u32;
     fn LoadLibraryW(path: *const u16) -> *mut c_void;
     fn GetCurrentThread() -> *mut c_void;
+    fn GetLastError() -> u32;
     fn RtlCaptureStackBackTrace(
         skip: u32,
         capture: u32,
@@ -1439,9 +1466,25 @@ extern "system" fn hk_openproc(access: u32, inherit: i32, pid: u32) -> isize {
     unsafe {
         let f: extern "system" fn(u32, i32, u32) -> isize = std::mem::transmute(O_OPENPROC);
         let h = f(access, inherit, pid);
+        if h != 0 {
+            remember_handle_pid(h as usize, pid);
+        }
         if TRACE_ACTIVE.load(Ordering::Relaxed) && h != 0 {
+            let mut nm = String::new();
+            if O_QFPIN != 0 {
+                let qf: extern "system" fn(usize, u32, *mut u16, u32, *mut u32) -> i32 =
+                    std::mem::transmute(O_QFPIN);
+                let mut wbuf = [0u16; 512];
+                let mut rl: u32 = 0;
+                if qf(h as usize, 0, wbuf.as_mut_ptr(), 512, &mut rl) != 0 {
+                    let l = (rl as usize / 2).min(511);
+                    nm = String::from_utf16_lossy(&wbuf[..l]);
+                }
+            }
             if let Some(_g) = HookGuard::enter() {
-                log(&format!("HIT OpenProcess(pid={pid:#x}, access={access:#x}) -> {h:#x}"));
+                log(&format!(
+                    "HIT OpenProcess(pid={pid:#x}, access={access:#x}) name=\"{nm}\""
+                ));
             }
         }
         h
@@ -1453,6 +1496,20 @@ extern "system" fn hk_qfpin(h: usize, flags: u32, buf: *mut u16, len: u32, retle
         let f: extern "system" fn(usize, u32, *mut u16, u32, *mut u32) -> i32 =
             std::mem::transmute(O_QFPIN);
         let r = f(h, flags, buf, len, retlen);
+        if r == 0 {
+            log(&format!("QFPIN raw-FAIL h={h:#x} gle={:#x}", GetLastError()));
+        }
+        if r == 0 && pid_for_handle(h) != 0 && !buf.is_null() && len >= 48 {
+            let fake: Vec<u16> = FAKE_EXPLORER_W.encode_utf16().collect();
+            let n = ((len as usize - 1) / 2).min(fake.len() - 1);
+            std::ptr::copy_nonoverlapping(fake.as_ptr(), buf, n);
+            *buf.add(n) = 0;
+            if !retlen.is_null() {
+                *retlen = (n * 2) as u32;
+            }
+                        log(&format!("QFPIN FAILED gle={:#x} -> synthesized explorer.exe", GetLastError()));
+            return 1;
+        }
         if r != 0 && !buf.is_null() {
             let mut w = Vec::new();
             let mut i = 0usize;
@@ -2221,6 +2278,81 @@ extern "system" fn hk_strncat_s(dst: *mut u8, dstsz: usize, src: *const u8, cnt:
     }
 }
 
+/// Hide this DLL from the PEB loader lists (module-enumeration based checks).
+unsafe fn unlink_self_from_ldr() {
+    let peb: usize;
+    std::arch::asm!("mov {}, gs:[0x60]", out(reg) peb, options(nostack, preserves_flags));
+    if peb == 0 {
+        return;
+    }
+    let ldr = core::ptr::read_volatile((peb + 0x18) as *const usize);
+    if ldr == 0 {
+        return;
+    }
+    let self_base = SELF_BASE.load(Ordering::Relaxed);
+    if self_base == 0 {
+        return;
+    }
+    // walk InLoadOrderModuleList (Ldr+0x10)
+    let head = ldr + 0x10;
+    let mut cur = core::ptr::read_volatile(head as *const usize);
+    let mut steps = 0;
+    while cur != head && cur != 0 && steps < 512 {
+        let entry = cur; // entry+0 = InLoadOrderLinks
+        let dll_base = core::ptr::read_volatile((entry + 0x30) as *const usize);
+        let next = *(cur as *const usize);
+        if dll_base == self_base {
+            // unlink from all three lists
+            let lists = [0usize, 0x10, 0x20];
+            for off in lists {
+                let node = entry + off;
+                let flink = core::ptr::read_volatile(node as *const usize);
+                let blink = core::ptr::read_volatile((node + 8) as *const usize);
+                if flink == 0 || blink == 0 {
+                    continue;
+                }
+                core::ptr::write_volatile((flink + 8) as *mut usize, blink); // flink->Blink = blink
+                core::ptr::write_volatile(blink as *mut usize, flink); // blink->Flink = flink
+                // self-point the node
+                *(node as *mut usize) = node;
+                *((node + 8) as *mut usize) = node;
+            }
+            // FullDllName at entry+0x48, BaseDllName at entry+0x58:
+            // rewrite buffers to the System32 originals
+            let sys_full = "C:\\Windows\\System32\\vcruntime140.dll";
+            let mut w: Vec<u16> = sys_full.encode_utf16().collect();
+            w.push(0);
+            let full_us = entry + 0x48;
+            let full_len = core::ptr::read_volatile(full_us as *const u16) as usize;
+            let full_cap = core::ptr::read_volatile((full_us + 2) as *const u16) as usize;
+            let full_ptr = core::ptr::read_volatile((full_us + 8) as *const usize);
+            if full_cap >= w.len() && full_ptr != 0 {
+                for (i, c) in w.iter().enumerate() {
+                    core::ptr::write_volatile((full_ptr + i * 2) as *mut u16, *c);
+                }
+                core::ptr::write_volatile(full_us as *mut u16, ((w.len() - 1) * 2) as u16);
+            }
+            let _ = full_len;
+            let base_us = entry + 0x58;
+            let base_cap = core::ptr::read_volatile((base_us + 2) as *const u16) as usize;
+            let base_ptr = core::ptr::read_volatile((base_us + 8) as *const usize);
+            let sys_base = "vcruntime140.dll";
+            let mut bw: Vec<u16> = sys_base.encode_utf16().collect();
+            bw.push(0);
+            if base_cap >= bw.len() && base_ptr != 0 {
+                for (i, c) in bw.iter().enumerate() {
+                    core::ptr::write_volatile((base_ptr + i * 2) as *mut u16, *c);
+                }
+                core::ptr::write_volatile(base_us as *mut u16, ((bw.len() - 1) * 2) as u16);
+            }
+            log("PEB Ldr: vcruntime140.dll entry unlinked + paths spoofed");
+            break;
+        }
+        cur = next;
+        steps += 1;
+    }
+}
+
 unsafe fn init_once() {
     if INIT_DONE.load(Ordering::Acquire) {
         return;
@@ -2244,6 +2376,8 @@ unsafe fn init_once() {
         SELF_BASE.store(sb, Ordering::Relaxed);
         SELF_SIZE.store(ssz, Ordering::Relaxed);
     }
+
+    unlink_self_from_ldr();
 
     let orig_mod = GetModuleHandleA(b"VCRUNTIME140_orig.dll\0".as_ptr());
     if !orig_mod.is_null() {
@@ -2275,172 +2409,26 @@ unsafe fn init_once() {
 
         AddVectoredExceptionHandler(1, veh as *const () as *mut c_void);
 
-        let min_hooks = std::env::var("VC_MINHOOKS").is_ok();
-        O_VP = hook_iat(module, "kernel32.dll", "VirtualProtect", hk_virtual_protect as usize);
-        if !min_hooks {
-            O_GPA = hook_iat(module, "kernel32.dll", "GetProcAddress", hk_gpa as usize);
-            O_GCPID = hook_iat(module, "kernel32.dll", "GetCurrentProcessId", hk_gcpid as usize);
-        }
-        O_EXIT = hook_iat(module, "kernel32.dll", "ExitProcess", hk_exit as usize);
-        O_TERM = hook_iat(module, "kernel32.dll", "TerminateProcess", hk_term as usize);
+        // IAT hooks DISABLED: Code 67 is an IAT-hook detector (fires exactly when
+        // the exe IAT points into a non-system module). Only inline hooks remain.
+        log("[IAT hooks disabled (anti Code 67)]");
 
-        O_MB = hook_iat(module, "user32.dll", "MessageBoxA", hk_mb as usize);
-        O_GSFTA = hook_iat(module, "kernel32.dll", "GetSystemFirmwareTableA", hk_gsfta as usize);
-        O_GSFTW = hook_iat(module, "kernel32.dll", "GetSystemFirmwareTableW", hk_gsftw as usize);
-        O_REGQVA = hook_iat(module, "kernel32.dll", "RegGetValueA", hk_regqva as usize);
-        O_REGQVW = hook_iat(module, "kernel32.dll", "RegGetValueW", hk_regqvw as usize);
-        O_COCREATE = hook_iat(module, "ole32.dll", "CoCreateInstance", hk_cocreate as usize);
         crate::dmaspoof::install();
-
-        O_SNAPSHOT = hook_iat(module, "kernel32.dll", "CreateToolhelp32Snapshot", hk_snapshot as usize);
-        O_P32FIRST = hook_iat(module, "kernel32.dll", "Process32FirstW", hk_p32first as usize);
-        O_P32NEXT = hook_iat(module, "kernel32.dll", "Process32NextW", hk_p32next as usize);
-        hook_iat(module, "kernel32.dll", "Process32First", hk_p32first as usize);
-        hook_iat(module, "kernel32.dll", "Process32Next", hk_p32next as usize);
-        O_M32FIRST = hook_iat(module, "kernel32.dll", "Module32FirstW", hk_m32first as usize);
-        O_M32NEXT = hook_iat(module, "kernel32.dll", "Module32NextW", hk_m32next as usize);
-        hook_iat(module, "kernel32.dll", "Module32First", hk_m32first as usize);
-        hook_iat(module, "ntdll.dll", "NtQuerySystemInformation", hk_ntqsi as usize);
-        O_ENUMPROCS = hook_iat(module, "kernel32.dll", "EnumProcesses", hk_enumprocs as usize);
-        O_OPENPROC = hook_iat(module, "kernel32.dll", "OpenProcess", hk_openproc as usize);
-        O_QFPIN = hook_iat(module, "kernel32.dll", "QueryFullProcessImageNameW", hk_qfpin as usize);
-        O_CLOSEHANDLE = hook_iat(module, "kernel32.dll", "CloseHandle", hk_closehandle_log as usize);
-        O_QFPINA = hook_iat(module, "kernel32.dll", "QueryFullProcessImageNameA", hk_qfpina as usize);
-        O_GPIFA = hook_iat(module, "kernel32.dll", "GetProcessImageFileNameA", hk_gpifa as usize);
-        O_GPIFW = hook_iat(module, "kernel32.dll", "GetProcessImageFileNameW", hk_gpifw as usize);
-        hook_iat(module, "kernel32.dll", "Module32Next", hk_m32next as usize);
-
-        hook_iat(module, "wintrust.dll", "WinVerifyTrust", hk_winverifytrust as usize);
-
-        O_GETCH = hook_iat(
-            module,
-            "api-ms-win-crt-conio-l1-1-0.dll",
-            "_getch",
-            hk_getch as usize,
-        );
-        hook_iat(module, "api-ms-win-crt-string-l1-1-0.dll", "_wcsicmp", hk_wcsicmp_log as usize);
-        hook_iat(module, "api-ms-win-crt-string-l1-1-0.dll", "wcscmp", hk_wcsicmp_log as usize);
-        if !min_hooks {
-            O_STRICMP = hook_iat(
-                module,
-                "api-ms-win-crt-string-l1-1-0.dll",
-                "_stricmp",
-                hk_stricmp as usize,
-            );
-            O_STRNCPY = hook_iat(
-                module,
-                "api-ms-win-crt-string-l1-1-0.dll",
-                "strncpy_s",
-                hk_strncpy_s as usize,
-            );
-            O_STRNCAT = hook_iat(
-                module,
-                "api-ms-win-crt-string-l1-1-0.dll",
-                "strncat_s",
-                hk_strncat_s as usize,
-            );
-        }
-
-        O_BCRYPT_OPEN_ALG = hook_iat(
-            module,
-            "bcrypt.dll",
-            "BCryptOpenAlgorithmProvider",
-            hk_bcrypt_open_alg as usize,
-        );
-        O_BCRYPT_CLOSE_ALG = hook_iat(
-            module,
-            "bcrypt.dll",
-            "BCryptCloseAlgorithmProvider",
-            hk_bcrypt_close_alg as usize,
-        );
-        O_BCRYPT_GET_PROP = hook_iat(
-            module,
-            "bcrypt.dll",
-            "BCryptGetProperty",
-            hk_bcrypt_get_prop as usize,
-        );
-        O_BCRYPT_SET_PROP = hook_iat(
-            module,
-            "bcrypt.dll",
-            "BCryptSetProperty",
-            hk_bcrypt_set_prop as usize,
-        );
-        O_BCRYPT_CREATE_HASH = hook_iat(
-            module,
-            "bcrypt.dll",
-            "BCryptCreateHash",
-            hk_bcrypt_create_hash as usize,
-        );
-        O_BCRYPT_HASH_DATA = hook_iat(
-            module,
-            "bcrypt.dll",
-            "BCryptHashData",
-            hk_bcrypt_hash_data as usize,
-        );
-        O_BCRYPT_FINISH_HASH = hook_iat(
-            module,
-            "bcrypt.dll",
-            "BCryptFinishHash",
-            hk_bcrypt_finish_hash as usize,
-        );
-        O_BCRYPT_DESTROY_HASH = hook_iat(
-            module,
-            "bcrypt.dll",
-            "BCryptDestroyHash",
-            hk_bcrypt_destroy_hash as usize,
-        );
-        O_BCRYPT_GEN_KEY = hook_iat(
-            module,
-            "bcrypt.dll",
-            "BCryptGenerateSymmetricKey",
-            hk_bcrypt_gen_sym_key as usize,
-        );
-        O_BCRYPT_DECRYPT = hook_iat(
-            module,
-            "bcrypt.dll",
-            "BCryptDecrypt",
-            hk_bcrypt_decrypt as usize,
-        );
-        O_BCRYPT_DESTROY_KEY = hook_iat(
-            module,
-            "bcrypt.dll",
-            "BCryptDestroyKey",
-            hk_bcrypt_destroy_key as usize,
-        );
-        O_BCRYPT_GEN_RANDOM = hook_iat(
-            module,
-            "bcrypt.dll",
-            "BCryptGenRandom",
-            hk_bcrypt_gen_random as usize,
-        );
-
-        O_CREATEFILEA = hook_iat(module, "kernel32.dll", "CreateFileA", hk_createfilea as usize);
-        O_GETFILEATTRSA = hook_iat(module, "kernel32.dll", "GetFileAttributesA", hk_getfileattrsa as usize);
-        O_FINDWINDOWA = hook_iat(module, "user32.dll", "FindWindowA", hk_findwindowa as usize);
-        O_OPENMUTEXA = hook_iat(module, "kernel32.dll", "OpenMutexA", hk_openmutexa as usize);
-
-        let mut buf = [0u8; 256];
-        let n = GetEnvironmentVariableA(
-            b"CRACKME_PW\0".as_ptr(),
-            buf.as_mut_ptr(),
-            buf.len() as u32,
-        );
-        if n > 0 && (n as usize) < buf.len() {
-            GUESS.extend_from_slice(&buf[..n as usize]);
-            GUESS.push(b'\r');
-            AUTO.store(true, Ordering::SeqCst);
-        }
-
-        log(&format!(
-            "[vcproxy] fast-init base={module:#x} size={img_sz:#x} orig_memcmp={:#x} auto={} pw_len={n} vp={O_VP:#x} gpa={O_GPA:#x} mb={O_MB:#x} getch={O_GETCH:#x}",
-            O_MEMCMP.load(Ordering::Relaxed),
-            AUTO.load(Ordering::Relaxed)
-        ));
+        crate::dmaspoof::install_memcmp_inline();
     }
 
     IN_HOOK.with(|c| c.set(false));
     TRACE_ACTIVE.store(true, Ordering::SeqCst);
     INIT_DONE.store(true, Ordering::Release);
+}
+
+#[no_mangle]
+unsafe extern "system" fn DllMain(_h: *mut u8, reason: u32, _r: *mut u8) -> i32 {
+    const DLL_THREAD_ATTACH: u32 = 2;
+    if reason == DLL_THREAD_ATTACH {
+        // DR0 approach retired
+    }
+    1
 }
 
 #[used]
