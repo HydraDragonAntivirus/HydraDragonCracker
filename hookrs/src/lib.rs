@@ -134,6 +134,120 @@ static mut MEMCMP: usize = 0;
 static mut STRCMP: usize = 0;
 static mut FINISH: usize = 0;
 static mut MB_A: usize = 0;
+static mut ZWQSI: usize = 0;
+static mut ZWQIP: usize = 0;
+static mut GSFTW: usize = 0;
+static mut GSFTA: usize = 0;
+
+extern "system" fn hook_zwqsi(
+    class: u32,
+    buf: *mut c_void,
+    len: u32,
+    retlen: *mut u32,
+) -> i32 {
+    unsafe {
+        let addr = ZWQSI;
+        if addr != 0 {
+            restore(addr);
+            let f: extern "system" fn(u32, *mut c_void, u32, *mut u32) -> i32 =
+                std::mem::transmute(addr);
+            let pre_hex = if class == 0xb6 && !buf.is_null() && len >= 16 {
+                hex(buf as *const u8, 16)
+            } else {
+                String::new()
+            };
+            let retaddr = if !buf.is_null() {
+                let sp: usize;
+                std::arch::asm!("mov {}, rsp", out(reg) sp, options(nostack));
+                *(sp as *const usize)
+            } else { 0 };
+            let r = f(class, buf, len, retlen);
+            write_jmp(addr, hook_zwqsi as usize);
+            if class == 0xb6 {
+                // SYSTEM_DMA_GUARD_INFORMATION: spoof DmaGuard* = enabled
+                if r == 0 && !buf.is_null() && len >= 8 {
+                    let b = buf as *mut u8;
+                    *b.add(0) = 1;
+                    *b.add(1) = 1;
+                    *b.add(2) = 1;
+                    *b.add(3) = 1;
+                }
+                let post_hex = if !buf.is_null() && len >= 56 {
+                    hex(buf as *const u8, 56)
+                } else {
+                    String::new()
+                };
+                log(&format!(
+                    "[fwtable] SPOOFED ret={r:#x} post={post_hex}"
+                ));
+            } else {
+                log(&format!("[zwqsi] class={class:#x} len={len:#x} ret={r:#x}"));
+            }
+            return r;
+        }
+    }
+    0
+}
+
+extern "system" fn hook_zwqip(
+    h: usize,
+    class: u32,
+    buf: *mut c_void,
+    len: u32,
+    retlen: *mut u32,
+) -> i32 {
+    unsafe {
+        let addr = ZWQIP;
+        if addr != 0 {
+            restore(addr);
+            let f: extern "system" fn(usize, u32, *mut c_void, u32, *mut u32) -> i32 =
+                std::mem::transmute(addr);
+            let r = f(h, class, buf, len, retlen);
+            write_jmp(addr, hook_zwqip as usize);
+            log(&format!("[zwqip] class={class:#x} ret={r:#x}"));
+            return r;
+        }
+    }
+    0
+}
+
+extern "system" fn hook_gsftw(provider: u32, table_id: u32, buf: *mut c_void, len: u32) -> u32 {
+    unsafe {
+        let addr = GSFTW;
+        if addr != 0 {
+            restore(addr);
+            let f: extern "system" fn(u32, u32, *mut c_void, u32) -> u32 =
+                std::mem::transmute(addr);
+            let r = f(provider, table_id, buf, len);
+            write_jmp(addr, hook_gsftw as usize);
+            log(&format!(
+                "[gsftw] prov={provider:#x} tbl={:#x} ret={r}",
+                table_id
+            ));
+            return r;
+        }
+    }
+    0
+}
+
+extern "system" fn hook_gsfta(provider: u32, table_id: u32, buf: *mut c_void, len: u32) -> u32 {
+    unsafe {
+        let addr = GSFTA;
+        if addr != 0 {
+            restore(addr);
+            let f: extern "system" fn(u32, u32, *mut c_void, u32) -> u32 =
+                std::mem::transmute(addr);
+            let r = f(provider, table_id, buf, len);
+            write_jmp(addr, hook_gsfta as usize);
+            log(&format!(
+                "[gsfta] prov={provider:#x} tbl={:#x} ret={r}",
+                table_id
+            ));
+            return r;
+        }
+    }
+    0
+}
 
 extern "system" fn hook_memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
     unsafe {
@@ -251,6 +365,32 @@ pub extern "system" fn DllMain(_inst: *mut c_void, reason: u32, _r: *mut c_void)
             if MB_A != 0 {
                 patch(MB_A, hook_mb_a as usize);
             }
+            ZWQSI = resolve(b"ntdll.dll\0", b"ZwQuerySystemInformation\0");
+            if ZWQSI == 0 {
+                ZWQSI = resolve(b"ntdll.dll\0", b"NtQuerySystemInformation\0");
+            }
+            if ZWQSI != 0 {
+                patch(ZWQSI, hook_zwqsi as usize);
+            }
+            ZWQIP = resolve(b"ntdll.dll\0", b"ZwQueryInformationProcess\0");
+            if ZWQIP == 0 {
+                ZWQIP = resolve(b"ntdll.dll\0", b"NtQueryInformationProcess\0");
+            }
+            if ZWQIP != 0 {
+                patch(ZWQIP, hook_zwqip as usize);
+            }
+            GSFTW = resolve(b"kernel32.dll\0", b"GetSystemFirmwareTableW\0");
+            if GSFTW != 0 {
+                patch(GSFTW, hook_gsftw as usize);
+            }
+            GSFTA = resolve(b"kernel32.dll\0", b"GetSystemFirmwareTableA\0");
+            if GSFTA != 0 {
+                patch(GSFTA, hook_gsfta as usize);
+            }
+            log(&format!(
+                "targets zwqsi={:#x} zwqip={:#x} gsftw={:#x} gsfta={:#x}",
+                ZWQSI, ZWQIP, GSFTW, GSFTA
+            ));
         }
     }
     1
