@@ -127,6 +127,8 @@ extern "system" {
     fn GetModuleHandleA(name: *const u8) -> *mut c_void;
     fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
     fn GetEnvironmentVariableA(name: *const u8, buf: *mut u8, size: u32) -> u32;
+    fn LoadLibraryW(path: *const u16) -> *mut c_void;
+    fn GetCurrentThread() -> *mut c_void;
     fn RtlCaptureStackBackTrace(
         skip: u32,
         capture: u32,
@@ -892,6 +894,15 @@ extern "system" fn hk_gpa(h: *mut c_void, name: *const u8) -> *mut c_void {
         }
         let r = f(h, name);
         let raw = cstr_bytes(name, 96);
+        if TRACE_ACTIVE.load(Ordering::Relaxed) && !raw.is_empty() && raw.len() > 2 {
+            if let Ok(nm) = std::str::from_utf8(raw) {
+                if nm.is_ascii() && nm.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.') {
+                    if let Some(_g) = HookGuard::enter() {
+                        log(&format!("GPA {nm}"));
+                    }
+                }
+            }
+        }
         if raw == b"WinVerifyTrust" {
             if TRACE_ACTIVE.load(Ordering::Relaxed) {
                 if let Some(_g) = HookGuard::enter() {
@@ -1192,7 +1203,19 @@ extern "system" fn hk_snapshot(flags: u32, pid: u32) -> isize {
             }
         }
         let f: extern "system" fn(u32, u32) -> isize = std::mem::transmute(O_SNAPSHOT);
-        f(flags, pid)
+        let r = f(flags, pid);
+        // Arm the single-step tracer when the crackme snapshots modules of
+        // another process (last visible event before the Code 65 check fires).
+        if flags == 0x18 && !STEP_DUMPING && !STEP_ON.swap(true, Ordering::SeqCst) {
+            log("STEP tracer ARMED (module snapshot of foreign pid)");
+            std::arch::asm!(
+                "pushfq",
+                "or qword ptr [rsp], 0x100",
+                "popfq",
+                options(nostack)
+            );
+        }
+        r
     }
 }
 
@@ -1625,6 +1648,151 @@ extern "system" fn hk_virtual_protect(
     }
 }
 
+static mut O_GSFTA: usize = 0;
+static mut O_GSFTW: usize = 0;
+static mut O_REGQVW: usize = 0;
+static mut O_REGQVA: usize = 0;
+static mut O_COCREATE: usize = 0;
+
+// ---- single-step tracer (IOMMU check window) ----
+const STEP_RING_N: usize = 4 * 1024 * 1024;
+static STEP_ON: AtomicBool = AtomicBool::new(false);
+static STEP_IDX: AtomicUsize = AtomicUsize::new(0);
+static mut STEP_RING: [u32; STEP_RING_N] = [0; STEP_RING_N];
+static mut STEP_DUMPING: bool = false;
+
+const STEP_DUMP_PATH: &str = "C:\\Users\\semae\\AppData\\Local\\Temp\\oc\\hijack\\run41\\steps.bin";
+
+unsafe fn step_dump_tail(want: usize) {
+    if STEP_DUMPING {
+        return;
+    }
+    STEP_DUMPING = true;
+    let total = STEP_IDX.load(Ordering::Relaxed);
+    let n = want.min(total).min(STEP_RING_N);
+    let mut out = Vec::with_capacity(n * 4);
+    for k in (total - n)..total {
+        out.extend_from_slice(&STEP_RING[k % STEP_RING_N].to_le_bytes());
+    }
+    if let Ok(mut f) = std::fs::File::create(STEP_DUMP_PATH) {
+        use std::io::Write;
+        let _ = f.write_all(&(total as u64).to_le_bytes());
+        let _ = f.write_all(&out);
+    }
+    STEP_MODE_OFF.store(true, Ordering::SeqCst);
+    log(&format!("STEP dump done: {total} steps collected, dumped last {n}"));
+}
+
+static STEP_MODE_OFF: AtomicBool = AtomicBool::new(false);
+
+extern "system" fn hk_gsfta(provider: u32, table_id: u32, buf: *mut c_void, len: u32) -> u32 {
+    unsafe {
+        let f: extern "system" fn(u32, u32, *mut c_void, u32) -> u32 = std::mem::transmute(O_GSFTA);
+        let r = f(provider, table_id, buf, len);
+        let pid = [
+            (table_id & 0xff) as u8,
+            ((table_id >> 8) & 0xff) as u8,
+            ((table_id >> 16) & 0xff) as u8,
+            ((table_id >> 24) & 0xff) as u8,
+        ];
+        if let Some(_g) = HookGuard::enter() {
+            log(&format!(
+                "HIT GetSystemFirmwareTableA(prov={:#x}, table={:?}) -> {r}",
+                provider, std::str::from_utf8(&pid).unwrap_or("?"),
+            ));
+        }
+        r
+    }
+}
+
+extern "system" fn hk_gsftw(provider: u32, table_id: u32, buf: *mut c_void, len: u32) -> u32 {
+    unsafe {
+        let f: extern "system" fn(u32, u32, *mut c_void, u32) -> u32 = std::mem::transmute(O_GSFTW);
+        let r = f(provider, table_id, buf, len);
+        let pid = [
+            (table_id & 0xff) as u8,
+            ((table_id >> 8) & 0xff) as u8,
+            ((table_id >> 16) & 0xff) as u8,
+            ((table_id >> 24) & 0xff) as u8,
+        ];
+        if let Some(_g) = HookGuard::enter() {
+            log(&format!(
+                "HIT GetSystemFirmwareTableW(prov={:#x}, table={:?}) -> {r}",
+                provider, std::str::from_utf8(&pid).unwrap_or("?"),
+            ));
+        }
+        r
+    }
+}
+
+extern "system" fn hk_regqva(
+    key: usize,
+    name: *const u8,
+    _opt: u32,
+    _flags: u32,
+    data: *mut c_void,
+    dlen: *mut u32,
+) -> i32 {
+    unsafe {
+        let f: extern "system" fn(usize, *const u8, u32, u32, *mut c_void, *mut u32) -> i32 =
+            std::mem::transmute(O_REGQVA);
+        let r = f(key, name, _opt, _flags, data, dlen);
+        let nm = if name.is_null() { "<def>".to_string() } else { safe_cstr(name, 200) };
+        if let Some(_g) = HookGuard::enter() {
+            log(&format!("HIT RegGetValueA({nm}) -> {r}"));
+        }
+        r
+    }
+}
+
+extern "system" fn hk_regqvw(
+    key: usize,
+    name: *const u16,
+    _opt: u32,
+    _flags: u32,
+    data: *mut c_void,
+    dlen: *mut u32,
+) -> i32 {
+    unsafe {
+        let f: extern "system" fn(usize, *const u16, u32, u32, *mut c_void, *mut u32) -> i32 =
+            std::mem::transmute(O_REGQVW);
+        let r = f(key, name, _opt, _flags, data, dlen);
+        let mut w = Vec::new();
+        if !name.is_null() {
+            let mut i = 0usize;
+            while i < 100 {
+                let c = std::ptr::read_volatile(name.add(i));
+                if c == 0 { break; }
+                w.push(c);
+                i += 1;
+            }
+        }
+        let nm = if name.is_null() { "<def>".to_string() } else { String::from_utf16_lossy(&w) };
+        if let Some(_g) = HookGuard::enter() {
+            log(&format!("HIT RegGetValueW({nm}) -> {r}"));
+        }
+        r
+    }
+}
+
+extern "system" fn hk_cocreate(
+    clsid: *const u16,
+    outer: *mut c_void,
+    ctx: u32,
+    iid: *const u16,
+    out: *mut *mut c_void,
+) -> i32 {
+    unsafe {
+        let f: extern "system" fn(*const u16, *mut c_void, u32, *const u16, *mut *mut c_void) -> i32 =
+            std::mem::transmute(O_COCREATE);
+        let r = f(clsid, outer, ctx, iid, out);
+        if let Some(_g) = HookGuard::enter() {
+            log(&format!("HIT CoCreateInstance(ctx={ctx:#x}) -> {r}"));
+        }
+        r
+    }
+}
+
 extern "system" fn hk_mb(hwnd: *mut c_void, text: *const u8, cap: *const u8, ty: u32) -> i32 {
     unsafe {
         let f: extern "system" fn(*mut c_void, *const u8, *const u8, u32) -> i32 =
@@ -1636,9 +1804,10 @@ extern "system" fn hk_mb(hwnd: *mut c_void, text: *const u8, cap: *const u8, ty:
                 "MessageBoxA cap=\"{c}\" text=\"{t}\" ty={ty:#x} caller={}",
                 caller_rvas(1, 8)
             ));
-            if t.starts_with("Code 70") {
+            if t.starts_with("Code ") || t.contains("Code ") {
+                step_dump_tail(300_000);
                 TAMPER.store(true, Ordering::SeqCst);
-                log("TAMPER Code 70 suppressed -> returning IDOK");
+                log("TAMPER check-suppressed (Code msg) -> returning IDOK");
                 return 1;
             }
             if t.contains("is currently open") {
@@ -1659,7 +1828,17 @@ extern "system" fn hk_exit(code: u32) {
         if let Some(_g) = HookGuard::enter() {
             log(&format!("ExitProcess code={code} caller={}", caller_rvas(1, 6)));
             if TAMPER.load(Ordering::SeqCst) {
-                log("ExitProcess suppressed due to TAMPER");
+                log("ExitProcess suppressed -> terminating caller thread only");
+                let tid = win_tid();
+                log(&format!("killing thread tid={tid:#x}"));
+                // Never return: end this thread so the rest of the process lives on.
+                let th = GetCurrentThread();
+                let tt: extern "system" fn(*mut c_void, u32) -> i32 =
+                    std::mem::transmute(GetProcAddress(
+                        GetModuleHandleA(b"KERNEL32.dll\0".as_ptr()),
+                        b"TerminateThread\0".as_ptr(),
+                    ));
+                tt(th as *mut c_void, 0);
                 return;
             }
         }
@@ -1708,6 +1887,31 @@ extern "system" fn veh(ep: *mut ExceptionPointers) -> i32 {
             return 0;
         }
         let rec = &*rec_ptr;
+        // single-step tracer
+        if rec.code == 0x8000_0004 && STEP_ON.load(Ordering::Relaxed) {
+            let c = ctx_ptr as usize;
+            let rip = *((c + 0xf8) as *const usize);
+            let efl = (c + 0xf0) as *mut usize;
+            // always clear TF first so our own handling doesn't nest
+            *efl &= !0x100;
+            let base = EXE_BASE.load(Ordering::Relaxed);
+            let sz = EXE_SIZE.load(Ordering::Relaxed);
+            let in_exe = base != 0 && rip >= base && rip < base + sz;
+            let in_self = {
+                let sb = SELF_BASE.load(Ordering::Relaxed);
+                let ss = SELF_SIZE.load(Ordering::Relaxed);
+                sb != 0 && rip >= sb && rip < sb + ss
+            };
+            if in_exe && !in_self && !STEP_DUMPING {
+                let i = STEP_IDX.fetch_add(1, Ordering::Relaxed);
+                STEP_RING[i % STEP_RING_N] = (rip - base) as u32;
+            }
+            // keep tracing everywhere (except our own module) by re-arming TF
+            if !in_self {
+                *efl |= 0x100;
+            }
+            return -1; // EXCEPTION_CONTINUE_EXECUTION
+        }
         if rec.code != 0x8000_0001
             && rec.code != 0x8000_0004
             && rec.code != 0x4001_0006
@@ -2047,6 +2251,19 @@ unsafe fn init_once() {
         }
     }
 
+    // Optional DLL injection: VC_LOAD_DLL=<path> -> LoadLibraryW at init.
+    if let Ok(dll_path) = std::env::var("VC_LOAD_DLL") {
+        let mut w: Vec<u16> = dll_path.encode_utf16().collect();
+        w.push(0);
+        let h = LoadLibraryW(w.as_ptr());
+        if let Some(_g) = HookGuard::enter() {
+            log(&format!(
+                "VC_LOAD_DLL {dll_path} -> {}",
+                if h.is_null() { "FAILED" } else { "loaded" }
+            ));
+        }
+    }
+
     let module = GetModuleHandleA(std::ptr::null()) as usize;
     if module != 0 {
         EXE_BASE.store(module, Ordering::Relaxed);
@@ -2066,6 +2283,11 @@ unsafe fn init_once() {
         O_TERM = hook_iat(module, "kernel32.dll", "TerminateProcess", hk_term as usize);
 
         O_MB = hook_iat(module, "user32.dll", "MessageBoxA", hk_mb as usize);
+        O_GSFTA = hook_iat(module, "kernel32.dll", "GetSystemFirmwareTableA", hk_gsfta as usize);
+        O_GSFTW = hook_iat(module, "kernel32.dll", "GetSystemFirmwareTableW", hk_gsftw as usize);
+        O_REGQVA = hook_iat(module, "kernel32.dll", "RegGetValueA", hk_regqva as usize);
+        O_REGQVW = hook_iat(module, "kernel32.dll", "RegGetValueW", hk_regqvw as usize);
+        O_COCREATE = hook_iat(module, "ole32.dll", "CoCreateInstance", hk_cocreate as usize);
 
         O_SNAPSHOT = hook_iat(module, "kernel32.dll", "CreateToolhelp32Snapshot", hk_snapshot as usize);
         O_P32FIRST = hook_iat(module, "kernel32.dll", "Process32FirstW", hk_p32first as usize);
