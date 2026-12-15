@@ -107,6 +107,44 @@ unsafe fn modrm_block_len(p: *const u8, off: usize) -> Option<(usize, Option<usi
     Some((len, rip_disp))
 }
 
+/// Win10/11 ntdll syscall stub decoder:
+/// 4C 8B D1            mov r10, rcx
+/// B8 imm32            mov eax, <ssn>
+/// [F6 04 25 08 0F FE 7F 01]  test byte ptr [SharedUserData+0x308], 1
+/// 0F 05               syscall
+/// C3 | C2 imm16 | CD 2E   ret
+unsafe fn decode_syscall_stub(p: *const u8) -> Option<(usize, Option<usize>)> {
+    if *p != 0x4C || *p.add(1) != 0x8B || *p.add(2) != 0xD1 || *p.add(3) != 0xB8 {
+        return None;
+    }
+    let mut len = 8usize;
+    if *p.add(8) == 0xF6 && *p.add(9) == 0x04 && *p.add(10) == 0x25 {
+        len += 8;
+    }
+    // Win11: optional jne +3 (CFG stub) before syscall
+    if *p.add(len) == 0x75 {
+        len += 2;
+    }
+    if *p.add(len) == 0x0F && *p.add(len + 1) == 0x05 {
+        len += 2;
+    } else {
+        return None;
+    }
+    if *p.add(len) == 0xC3 {
+        len += 1;
+    } else if *p.add(len) == 0xC2 {
+        len += 3;
+    } else if *p.add(len) == 0xCD && *p.add(len + 1) == 0x2E {
+        len += 2;
+        if *p.add(len) == 0xC3 {
+            len += 1;
+        }
+    } else {
+        return None;
+    }
+    Some((len, None))
+}
+
 unsafe fn decode_instruction(p: *const u8) -> Option<(usize, Option<usize>)> {
     let mut off = 0usize;
     loop {
@@ -206,6 +244,36 @@ unsafe fn alloc_trampoline_mem(target: usize, needs_near: bool) -> *mut c_void {
 }
 
 unsafe fn make_trampoline(p: *mut u8) -> Option<*mut c_void> {
+    // syscall stub pattern: mov r10,rcx; mov eax,imm32; [test byte [0x7FFE0F08],1;]
+    // syscall; ret/C3/C2/CD 2E — ntdll Nt* stubs (NtCreateThreadEx etc.)
+    if let Some((stub_len, _rip)) = decode_syscall_stub(p) {
+        let mem = alloc_trampoline_mem(p as usize, false);
+        if mem.is_null() {
+            return None;
+        }
+        let dst = mem as *mut u8;
+        core::ptr::copy_nonoverlapping(p, dst, stub_len);
+        // jmp [rip+0] back to p+stub_len (touches no register)
+        let back = p.add(stub_len) as usize as u64;
+        core::ptr::write(dst.add(stub_len), 0xFF);
+        core::ptr::write(dst.add(stub_len + 1), 0x25);
+        core::ptr::write(dst.add(stub_len + 2), 0x00);
+        core::ptr::write(dst.add(stub_len + 3), 0x00);
+        core::ptr::write(dst.add(stub_len + 4), 0x00);
+        core::ptr::write(dst.add(stub_len + 5), 0x00);
+        core::ptr::write_unaligned(
+            dst.add(stub_len + 6) as *mut u64,
+            u64::from_le_bytes(back.to_le_bytes()),
+        );
+        FlushInstructionCache(GetCurrentProcess(), mem, 64);
+        let old = protect_rw(p as usize, stub_len + 16);
+        if old == 0 {
+            return None;
+        }
+        write_jmp_patch(p as usize, dst as u64);
+        restore_prot(p as usize, stub_len + 16, old);
+        return Some(mem as *mut c_void);
+    }
     let mut src_off = 0usize;
     let mut plan: Vec<(usize, usize, Option<usize>)> = Vec::new();
     while src_off < 12 {
@@ -843,6 +911,17 @@ unsafe extern "system" fn hk_qfpina(h: *mut c_void, flags: u32, buf: *mut u8, le
     }
     let f: FnQfpinA = std::mem::transmute(T_QFPINA.load(Ordering::SeqCst));
     let raw_r = f(h, flags, buf, len);
+    if raw_r == 0 && !buf.is_null() && !len.is_null() {
+        // Launch-method check: parent identity query failed -> synthesize
+        // explorer.exe so a double-click launch looks legitimate.
+        write_fake_explorer_a(buf, len, orig_cap);
+        log_msg(&format!(
+            "QFPINA(raw FAIL h={:x} gle={}) -> synthesized C:\\Windows\\explorer.exe",
+            h as usize,
+            crate::last_error()
+        ));
+        return 1;
+    }
     let name = if raw_r != 0 { u8_to_string(buf, 260) } else { String::from("<FAIL>") };
     if QFPIN_LOG_CNT.fetch_add(1, Ordering::Relaxed) < 30 {
         let l = if len.is_null() { 0u32 } else { core::ptr::read_volatile(len) };
@@ -870,6 +949,17 @@ unsafe extern "system" fn hk_qfpinw(h: *mut c_void, flags: u32, buf: *mut u16, l
     }
     let f: FnQfpinW = std::mem::transmute(T_QFPINW.load(Ordering::SeqCst));
     let raw_r = f(h, flags, buf, len);
+    if raw_r == 0 && !buf.is_null() && !len.is_null() {
+        // Launch-method check: parent identity query failed -> synthesize
+        // explorer.exe so a double-click launch looks legitimate.
+        write_fake_explorer_w(buf, len, orig_cap);
+        log_msg(&format!(
+            "QFPINW(raw FAIL h={:x} gle={}) -> synthesized C:\\Windows\\explorer.exe",
+            h as usize,
+            crate::last_error()
+        ));
+        return 1;
+    }
     let name = if raw_r != 0 { u16_to_string(buf, 260) } else { String::from("<FAIL>") };
     if QFPIN_LOG_CNT.fetch_add(1, Ordering::Relaxed) < 30 {
         let l = if len.is_null() { 0u32 } else { core::ptr::read_volatile(len) };

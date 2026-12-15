@@ -26,6 +26,17 @@ static ENTER_TID: AtomicUsize = AtomicUsize::new(0);
 static SNAP_TID: AtomicUsize = AtomicUsize::new(0);
 static SNAP_OBJ: AtomicUsize = AtomicUsize::new(0);
 
+static SUBMIT_TRACE: AtomicBool = AtomicBool::new(false);
+// bit0: TLS slot0 cleanup, bit1: BG thread suspend (default: 3)
+static SUBMIT_MODE: AtomicUsize = AtomicUsize::new(3);
+static VQ_CNT: AtomicUsize = AtomicUsize::new(0);
+static QPC_CNT: AtomicUsize = AtomicUsize::new(0);
+static GTICK_CNT: AtomicUsize = AtomicUsize::new(0);
+static GSAT_CNT: AtomicUsize = AtomicUsize::new(0);
+static GTC_CNT: AtomicUsize = AtomicUsize::new(0);
+static SLEEP_CNT: AtomicUsize = AtomicUsize::new(0);
+static BG_HANDLE: AtomicUsize = AtomicUsize::new(0);
+
 static EXE_BASE: AtomicUsize = AtomicUsize::new(0);
 static EXE_SIZE: AtomicUsize = AtomicUsize::new(0);
 static SELF_BASE: AtomicUsize = AtomicUsize::new(0);
@@ -54,21 +65,27 @@ static SHARD_PAGES: [AtomicUsize; 8] = [
 static LOG_FILE: Mutex<Option<File>> = Mutex::new(None);
 
 thread_local! {
-    static IN_HOOK: Cell<bool> = const { Cell::new(false) };
+    static IN_HOOK: Cell<u64> = const { Cell::new(0) };
 }
 
-struct HookGuard {
-    prev: bool,
+extern "system" {
+    fn GetTickCount() -> u32;
 }
+
+struct HookGuard;
 
 impl HookGuard {
     fn enter() -> Option<Self> {
+        // self-healing: a guard stuck for >2s (e.g. thread killed mid-hook)
+        // is automatically re-armed
+        let now = unsafe { GetTickCount() } as u64;
         IN_HOOK.with(|c| {
-            if c.get() {
-                None
+            let prev = c.get();
+            if prev == 0 || now.wrapping_sub(prev) > 2000 {
+                c.set(now);
+                Some(Self)
             } else {
-                c.set(true);
-                Some(Self { prev: false })
+                None
             }
         })
     }
@@ -76,7 +93,7 @@ impl HookGuard {
 
 impl Drop for HookGuard {
     fn drop(&mut self) {
-        IN_HOOK.with(|c| c.set(self.prev));
+        IN_HOOK.with(|c| c.set(0));
     }
 }
 
@@ -151,9 +168,127 @@ static mut O_BCRYPT_DECRYPT: usize = 0;
 static mut O_BCRYPT_DESTROY_KEY: usize = 0;
 static mut O_BCRYPT_GEN_RANDOM: usize = 0;
 
-#[link(name = "kernel32")]
+static mut O_VQ: usize = 0;
+static mut O_CT: usize = 0;
+static mut O_BTE: usize = 0;
+static mut O_NTCT: usize = 0;
+
+/// ntdll!NtCreateThreadEx hook: grow exe-spawned worker stacks
+/// (deep devirt recursion overflows 1MB stacks and kills the process).
+extern "system" fn hk_ntct(
+    th: *mut c_void,
+    access: u32,
+    attr: *mut c_void,
+    proc_: *mut c_void,
+    start: usize,
+    arg: *mut c_void,
+    flags: u32,
+    zerobits: usize,
+    stacksize: usize,
+    maxstacksize: usize,
+    alist: *mut c_void,
+) -> i32 {
+    unsafe {
+        let base = EXE_BASE.load(Ordering::Relaxed);
+        let sz = EXE_SIZE.load(Ordering::Relaxed);
+        let in_exe = base != 0 && start >= base && start < base + sz;
+        let (ns_commit, ns_max) = if in_exe {
+            (
+                if stacksize != 0 && stacksize < 0x8000000 { 0x8000000 } else { stacksize },
+                if maxstacksize != 0 && maxstacksize < 0x8000000 { 0x8000000 } else { maxstacksize },
+            )
+        } else {
+            (stacksize, maxstacksize)
+        };
+        if in_exe {
+            if let Some(_g) = HookGuard::enter() {
+                log(&format!(
+                    "NtCreateThreadEx start=+{:#x} stack={stacksize:#x}/{maxstacksize:#x}->{ns_commit:#x}/{ns_max:#x} flags={flags:#x}",
+                    start - base
+                ));
+            }
+        }
+        let f: extern "system" fn(
+            *mut c_void,
+            u32,
+            *mut c_void,
+            *mut c_void,
+            usize,
+            *mut c_void,
+            u32,
+            usize,
+            usize,
+            usize,
+            *mut c_void,
+        ) -> i32 = std::mem::transmute(O_NTCT);
+        f(
+            th,
+            access,
+            attr,
+            proc_,
+            start,
+            arg,
+            flags,
+            zerobits,
+            ns_commit,
+            ns_max,
+            alist,
+        )
+    }
+}
+
+/// CreateThread hook: grow small worker stacks so deep devirt recursion
+/// (vcruntime140 inner loop) does not overflow 1MB and kill the process.
+extern "system" fn hk_ct(
+    attr: *mut c_void,
+    stack: usize,
+    start: usize,
+    param: *mut c_void,
+    flags: u32,
+    tid_out: *mut u32,
+) -> isize {
+    unsafe {
+        let base = EXE_BASE.load(Ordering::Relaxed);
+        let sz = EXE_SIZE.load(Ordering::Relaxed);
+        let start_rva = if base != 0 && start >= base && start < base + sz {
+            Some(start - base)
+        } else {
+            None
+        };
+        let new_stack = if stack != 0 && stack < 0x8000000 {
+            0x8000000 // 128MB
+        } else {
+            stack
+        };
+        if let Some(rva) = start_rva {
+            if let Some(_g) = HookGuard::enter() {
+                log(&format!(
+                    "CreateThread start=+{rva:#x} stack={stack:#x}->{new_stack:#x}"
+                ));
+            }
+        }
+        let f: extern "system" fn(
+            *mut c_void,
+            usize,
+            usize,
+            *mut c_void,
+            u32,
+            *mut u32,
+        ) -> isize = std::mem::transmute(O_CT);
+        f(attr, new_stack, start, param, flags, tid_out)
+    }
+}
+static mut O_GTC: usize = 0;
+static mut O_SLEEP: usize = 0;
+static mut O_QPC: usize = 0;
+static mut O_GTICK: usize = 0;
+static mut O_GSAT: usize = 0;
+static mut O_NTQIT: usize = 0;
+
 extern "system" {
     fn GetModuleHandleA(name: *const u8) -> *mut c_void;
+    fn GetModuleHandleExW(flags: u32, addr: *const u16, mh: *mut *mut c_void) -> i32;
+    fn GetModuleFileNameW(mh: *mut c_void, buf: *mut u16, max: u32) -> u32;
     fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
     fn GetEnvironmentVariableA(name: *const u8, buf: *mut u8, size: u32) -> u32;
     fn LoadLibraryW(path: *const u16) -> *mut c_void;
@@ -169,6 +304,25 @@ extern "system" {
     fn VirtualProtect(addr: *mut c_void, size: usize, new: u32, old: *mut u32) -> i32;
     fn VirtualQuery(addr: *const c_void, mbi: *mut Mbi, len: usize) -> usize;
     fn ExitProcess(code: u32) -> !;
+    fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> isize;
+    fn Thread32First(h: isize, e: *mut ThreadEntry32) -> i32;
+    fn Thread32Next(h: isize, e: *mut ThreadEntry32) -> i32;
+    fn OpenThread(access: u32, inherit: i32, tid: u32) -> *mut c_void;
+    fn SuspendThread(h: *mut c_void) -> u32;
+    fn ResumeThread(h: *mut c_void) -> u32;
+    fn CloseHandle(h: *mut c_void) -> i32;
+    fn GetCurrentProcessId() -> u32;
+}
+
+#[repr(C)]
+struct ThreadEntry32 {
+    dwsize: u32,
+    cnt_usage: u32,
+    tid: u32,
+    owner_pid: u32,
+    base_pri: i32,
+    delta_pri: i32,
+    sticky: u32,
 }
 
 unsafe fn win_tid() -> u32 {
@@ -220,6 +374,10 @@ struct ExceptionPointers {
     context: *mut u8,
 }
 
+pub fn last_error() -> u32 {
+    unsafe { GetLastError() }
+}
+
 fn log(msg: &str) {
     let mut guard = match LOG_FILE.lock() {
         Ok(g) => g,
@@ -246,6 +404,16 @@ fn log(msg: &str) {
     }
 }
 
+unsafe fn raw_virtual_query(addr: *const c_void, mbi: *mut Mbi, len: usize) -> usize {
+    if O_VQ != 0 {
+        let f: extern "system" fn(*const c_void, *mut Mbi, usize) -> usize =
+            std::mem::transmute(O_VQ);
+        f(addr, mbi, len)
+    } else {
+        VirtualQuery(addr, mbi, len)
+    }
+}
+
 unsafe fn is_readable(addr: usize, len: usize) -> bool {
     if addr < 0x10000 || addr >= 0x7fff_ffff_ffff {
         return false;
@@ -254,7 +422,7 @@ unsafe fn is_readable(addr: usize, len: usize) -> bool {
         return true;
     }
     let mut mbi: Mbi = std::mem::zeroed();
-    if VirtualQuery(addr as *const c_void, &mut mbi, std::mem::size_of::<Mbi>()) == 0 {
+    if raw_virtual_query(addr as *const c_void, &mut mbi, std::mem::size_of::<Mbi>()) == 0 {
         return false;
     }
     let prot = mbi.protect & 0xff;
@@ -277,7 +445,7 @@ unsafe fn is_writable(addr: usize, len: usize) -> bool {
         return true;
     }
     let mut mbi: Mbi = std::mem::zeroed();
-    if VirtualQuery(addr as *const c_void, &mut mbi, std::mem::size_of::<Mbi>()) == 0 {
+    if raw_virtual_query(addr as *const c_void, &mut mbi, std::mem::size_of::<Mbi>()) == 0 {
         return false;
     }
     let prot = mbi.protect & 0xff;
@@ -1257,6 +1425,32 @@ const HIDES_PROCS: &[&str] = &[
     "procmon64.exe", "procmon.exe", "procexp64.exe", "procexp.exe",
     "httpdebugger.exe", "fiddler.exe", "dnspy.exe", "pestudio.exe",
     "httpdebuggerui.exe", "cheatengine.exe", "de4dot.exe", "die.exe",
+    // --- expanded: local machine + common analysis toolkit ---
+    "memreduct.exe", "everything.exe", "taskmgr.exe", "perfmon.exe",
+    "mmc.exe", "snippingtool.exe", "screencl.exe", "screentocli.exe",
+    "rustdesk.exe", "teamviewer.exe", "teamviewer_service.exe",
+    "anydesk.exe", "mstsc.exe", "hxd.exe", "winscp.exe",
+    "vmware-tray.exe", "vmware-authd.exe", "vmms.exe", "vmcompute.exe",
+    "vmnat.exe", "vmnetdhcp.exe", "vmware-hostd.exe", "vmware-vmx.exe",
+    "vboxsvc.exe", "vboxtray.exe", "virtualbox.exe",
+    "sbiesvc.exe", "sandman.exe", "sandboxiedcomlaunch.exe",
+    "proc_hacker.exe", "processhacker.exe", "systeminformer.exe",
+    "githubdesktop.exe", "chatgpt.exe", "codex.exe", "antigravity.exe",
+    "opencode.exe", "ollydbg.exe", "scylla.exe", "regshot.exe",
+    "httpdebuggerpro.exe", "charles.exe", "apimonitor.exe",
+    "httpdebuggerpro64.exe", "immunitydebugger.exe",
+];
+
+// window title/class substrings hidden from EnumWindows/FindWindow scans
+const HIDES_WIN: &[&str] = &[
+    "x64dbg", "x32dbg", "x96dbg", "ida", "ghidra", "cheat engine",
+    "process hacker", "process monitor", "process explorer",
+    "sysinternals", "hxd", "dnspy", "wireshark", "fiddler",
+    "api monitor", "regshot", "detect it easy", "pestudio",
+    "pe-bear", "scylla", "ollydbg", "immunity", "http debugger",
+    "charles", "sandboxie", "mem reduct", "everything",
+    "teamviewer", "rustdesk", "anydesk", "vmware", "virtualbox",
+    "procmon", "procexp", "windbg", "ollydbg", "resource hacker",
 ];
 
 unsafe fn p32_exe_name(ent: usize, is_wide: bool) -> String {
@@ -1785,8 +1979,42 @@ extern "system" fn hk_virtual_protect(
                         log(&format!(
                             "VirtualProtect[OBJ] addr={a:#x} size={size:#x} new={new_prot:#x} old={old_val:#x} obj={obj_ptr:#x} ret={ret} caller={callers}{extra}"
                         ));
+                        // submit-window close marker: 0x077D80 done, obj re-protected by +0x87288
+                        if is_submit
+                            && callers.contains("+0x87288")
+                            && SUBMIT_TRACE.swap(false, Ordering::SeqCst)
+                        {
+                            log_checksum_state(base, "POST");
+                            let tls_after = tls_slot0_op(false);
+                            resume_bg_thread();
+                            log(&format!(
+                                "SUBMIT[WINDOW-CLOSE] VQ={} QPC={} GTICK={} GSAT={} GTC={} SLEEP={} {tls_after}{}",
+                                VQ_CNT.load(Ordering::Relaxed),
+                                QPC_CNT.load(Ordering::Relaxed),
+                                GTICK_CNT.load(Ordering::Relaxed),
+                                GSAT_CNT.load(Ordering::Relaxed),
+                                GTC_CNT.load(Ordering::Relaxed),
+                                SLEEP_CNT.load(Ordering::Relaxed),
+                                format_tamper_state(base)
+                            ));
+                        }
                         if is_submit && callers.contains("+0x86e62") && new_prot == 0x04 && base != 0
                         {
+                            log_checksum_state(base, "PRE");
+                            let tls_pre = tls_slot0_op(false);
+                            log(&format!(
+                                "Submit[TLS-PRE] mode={:#x} tid={:#x} {tls_pre}",
+                                SUBMIT_MODE.load(Ordering::SeqCst),
+                                win_tid()
+                            ));
+                            let mode = SUBMIT_MODE.load(Ordering::SeqCst);
+                            let mut tls_str = String::from("tls-untouched");
+                            if mode & 1 != 0 {
+                                tls_str = tls_slot0_op(true);
+                            }
+                            if mode & 2 != 0 {
+                                suspend_bg_thread();
+                            }
                             for i in 0..6 {
                                 let p = base + 0xad0bc + i * 4;
                                 if is_writable(p, 4) {
@@ -1810,7 +2038,18 @@ extern "system" fn hk_virtual_protect(
                             if is_writable(base + 0xade50, 10) {
                                 core::ptr::write_bytes((base + 0xade50) as *mut u8, 0, 10);
                             }
-                            log("Submit[CLEANED] reset canaries/mask/score/env before 0x077D80");
+                            SUBMIT_TRACE.store(true, Ordering::SeqCst);
+                            VP_OTHER_CNT.store(0, Ordering::Relaxed);
+                            VP_OBJ_CNT.store(0, Ordering::Relaxed);
+                            VQ_CNT.store(0, Ordering::Relaxed);
+                            QPC_CNT.store(0, Ordering::Relaxed);
+                            GTICK_CNT.store(0, Ordering::Relaxed);
+                            GSAT_CNT.store(0, Ordering::Relaxed);
+                            GTC_CNT.store(0, Ordering::Relaxed);
+                            SLEEP_CNT.store(0, Ordering::Relaxed);
+                            log(&format!(
+                                "Submit[CLEANED mode={mode:#x}] reset canaries/mask/score/env [{tls_str}] before 0x077D80"
+                            ));
                         }
                     }
                 }
@@ -1862,6 +2101,346 @@ extern "system" fn hk_virtual_protect(
             }
         }
         ret
+    }
+}
+
+// ---- submit-window helpers (canary/tls/checksum diagnostics) ----
+
+unsafe fn watchdog_check_and_reset(base: usize, where_: &str) {
+    if base == 0 || !is_readable(base + 0xae590, 12) {
+        return;
+    }
+    let mask = u64_at(base + 0xae590);
+    let score = u32_at(base + 0xada40);
+    if mask != 0 || score != 0 {
+        log(&format!(
+            "WATCHDOG[{where_}] mask={mask:#x} score={score} -> reset caller={}{}",
+            caller_rvas(1, 6),
+            format_tamper_state(base)
+        ));
+        if is_writable(base + 0xae590, 8) {
+            *((base + 0xae590) as *mut u64) = 0;
+        }
+        if is_writable(base + 0xada40, 4) {
+            *((base + 0xada40) as *mut u32) = 0;
+        }
+    }
+}
+
+unsafe fn log_checksum_state(base: usize, tag: &str) {
+    if base == 0 {
+        return;
+    }
+    let a44 = safe_hex((base + 0xada44) as *const u8, 64, 64);
+    let d00 = safe_hex((base + 0xadd00) as *const u8, 256, 256);
+    let f0 = safe_hex((base + 0xad9f0) as *const u8, 256, 256);
+    let rdu64 = |off: usize| -> u64 {
+        if is_readable(base + off, 8) {
+            u64_at(base + off)
+        } else {
+            0
+        }
+    };
+    let rdu32 = |off: usize| -> u32 {
+        if is_readable(base + off, 4) {
+            u32_at(base + off)
+        } else {
+            0
+        }
+    };
+    log(&format!(
+        "CHK[{tag}] 0xada44[64]={a44}\nCHK[{tag}] 0xadd00[256]={d00}\nCHK[{tag}] 0xad9f0[256]={f0}\nCHK[{tag}] u64: e10={:#x} a60={:#x} eb8={:#x} df4={:#x} | u32: e10={:#x} a60={:#x} eb8={:#x} df4={:#x}",
+        rdu64(0xade10),
+        rdu64(0xada60),
+        rdu64(0xadeb8),
+        rdu64(0xaddf4),
+        rdu32(0xade10),
+        rdu32(0xada60),
+        rdu32(0xadeb8),
+        rdu32(0xaddf4),
+    ));
+}
+
+unsafe fn tls_slot0_op(clean: bool) -> String {
+    let mut tls_arr: usize = 0;
+    core::arch::asm!(
+        "mov {}, gs:[0x58]",
+        out(reg) tls_arr,
+        options(nostack, readonly, preserves_flags)
+    );
+    if tls_arr < 0x10000 || !is_readable(tls_arr, 8) {
+        return String::from("<no-tls-arr>");
+    }
+    let tls0 = *(tls_arr as *const usize);
+    if tls0 < 0x10000 || !is_readable(tls0, 0x88) {
+        return String::from("<no-tls0>");
+    }
+    let snap = format!(
+        "tls0={tls0:#x} 1c={:#x} 20={:#x} 48={:#x} 50={:#x} 60={:#x} 68={:#x} 70={:#x} 78={:#x}",
+        u32_at(tls0 + 0x1c),
+        u32_at(tls0 + 0x20),
+        u64_at(tls0 + 0x48),
+        u64_at(tls0 + 0x50),
+        u64_at(tls0 + 0x60),
+        u64_at(tls0 + 0x68),
+        u64_at(tls0 + 0x70),
+        u64_at(tls0 + 0x78)
+    );
+    if clean {
+        if is_writable(tls0 + 0x1c, 4) {
+            *((tls0 + 0x1c) as *mut u32) = 0;
+        }
+        if is_writable(tls0 + 0x20, 4) {
+            *((tls0 + 0x20) as *mut u32) = 0xffff_ffff;
+        }
+        if is_writable(tls0 + 0x48, 8) {
+            *((tls0 + 0x48) as *mut u64) = 0xdead_1337_cafe_0001;
+        }
+        if is_writable(tls0 + 0x50, 8) {
+            *((tls0 + 0x50) as *mut u64) = 0xdead_1337_cafe_0001;
+        }
+        if is_writable(tls0 + 0x60, 0x20) {
+            core::ptr::write_bytes((tls0 + 0x60) as *mut u8, 0, 0x20);
+        }
+        return format!("{snap} -> CLEANED");
+    }
+    snap
+}
+
+/// Suspend the background tamper-scanner thread (start RVA +0x581c0).
+unsafe fn suspend_bg_thread() {
+    let base = EXE_BASE.load(Ordering::Relaxed);
+    if base == 0 || O_NTQIT == 0 {
+        return;
+    }
+    let h_prev = BG_HANDLE.load(Ordering::SeqCst);
+    if h_prev != 0 {
+        SuspendThread(h_prev as *mut c_void);
+        log("BG thread re-suspended");
+        return;
+    }
+    let cur_tid = win_tid();
+    let my_pid = GetCurrentProcessId();
+    let qit: extern "system" fn(usize, u32, *mut c_void, u32, *mut u32) -> i32 =
+        std::mem::transmute(O_NTQIT);
+    let snap = CreateToolhelp32Snapshot(0x4, my_pid);
+    if snap == isize::MAX || snap == 0 {
+        log("BG scan: snapshot failed");
+        return;
+    }
+    let mut e: ThreadEntry32 = std::mem::zeroed();
+    e.dwsize = std::mem::size_of::<ThreadEntry32>() as u32;
+    let mut found = 0usize;
+    let mut scan_log = String::new();
+    if Thread32First(snap, &mut e) != 0 {
+        loop {
+            if e.owner_pid == my_pid && e.tid != cur_tid {
+                let h = OpenThread(0x42, 0, e.tid); // SUSPEND_RESUME | QUERY_INFORMATION
+                if !h.is_null() {
+                    let mut start: usize = 0;
+                    let st = qit(
+                        h as usize,
+                        9, // ThreadQuerySetWin32StartAddress
+                        &mut start as *mut usize as *mut c_void,
+                        8,
+                        std::ptr::null_mut(),
+                    );
+                    let rva = if st == 0 && start >= base {
+                        start.wrapping_sub(base)
+                    } else {
+                        usize::MAX
+                    };
+                    if rva == 0x581c0 {
+                        SuspendThread(h);
+                        BG_HANDLE.store(h as usize, Ordering::SeqCst);
+                        found = h as usize;
+                        log(&format!(
+                            "BG thread SUSPENDED tid={:#x} start=+{rva:#x}",
+                            e.tid
+                        ));
+                        break;
+                    }
+                    scan_log.push_str(&format!(
+                        " tid={:#x}start={}",
+                        e.tid,
+                        if rva == usize::MAX {
+                            format!("bad({st:#x})").to_string()
+                        } else {
+                            format!("+{rva:#x}")
+                        }
+                    ));
+                    CloseHandle(h);
+                }
+            }
+            if Thread32Next(snap, &mut e) == 0 {
+                break;
+            }
+        }
+    }
+    CloseHandle(snap as *mut c_void);
+    if found == 0 {
+        log(&format!("BG thread +0x581c0 NOT found; threads:{scan_log}"));
+    }
+}
+
+unsafe fn resume_bg_thread() {
+    let h = BG_HANDLE.swap(0, Ordering::SeqCst);
+    if h != 0 {
+        let c = ResumeThread(h as *mut c_void);
+        CloseHandle(h as *mut c_void);
+        log(&format!("BG thread RESUMED (prev_suspend_count={c})"));
+    }
+}
+
+// ---- submit-window API tracers (kernelbase trampolines) ----
+
+extern "system" fn hk_bte(
+    attr: *mut c_void,
+    stack: usize,
+    start: usize,
+    param: *mut c_void,
+    flags: u32,
+    tid_out: *mut u32,
+) -> isize {
+    unsafe {
+        let base = EXE_BASE.load(Ordering::Relaxed);
+        let sz = EXE_SIZE.load(Ordering::Relaxed);
+        let start_rva = if base != 0 && start >= base && start < base + sz {
+            Some(start - base)
+        } else {
+            None
+        };
+        let new_stack = if stack != 0 && stack < 0x8000000 {
+            0x8000000 // 128MB
+        } else {
+            stack
+        };
+        if let Some(rva) = start_rva {
+            if let Some(_g) = HookGuard::enter() {
+                log(&format!(
+                    "_beginthreadex start=+{rva:#x} stack={stack:#x}->{new_stack:#x}"
+                ));
+            }
+        }
+        let f: extern "system" fn(
+            *mut c_void,
+            usize,
+            usize,
+            *mut c_void,
+            u32,
+            *mut u32,
+        ) -> isize = std::mem::transmute(O_BTE);
+        f(attr, new_stack, start, param, flags, tid_out)
+    }
+}
+
+extern "system" fn hk_vq(addr: *const c_void, mbi: *mut Mbi, len: usize) -> usize {
+    unsafe {
+        let f: extern "system" fn(*const c_void, *mut Mbi, usize) -> usize =
+            std::mem::transmute(O_VQ);
+        let r = f(addr, mbi, len);
+        let base = EXE_BASE.load(Ordering::Relaxed);
+        if SUBMIT_TRACE.load(Ordering::Relaxed) && base != 0 {
+            if let Some(_g) = HookGuard::enter() {
+                watchdog_check_and_reset(base, "vq");
+                if r != 0 && !mbi.is_null() {
+                    let n = VQ_CNT.fetch_add(1, Ordering::Relaxed);
+                    if n < 120 {
+                        log(&format!(
+                            "VQ#{n} addr={:#x} base={:#x} size={:#x} state={:#x} prot={:#x} ty={:#x} caller={}",
+                            addr as usize,
+                            (*mbi).base,
+                            (*mbi).region_size,
+                            (*mbi).state,
+                            (*mbi).protect,
+                            (*mbi).ty,
+                            caller_rvas(1, 6)
+                        ));
+                    }
+                }
+            }
+        }
+        r
+    }
+}
+
+extern "system" fn hk_gtc(h: *mut c_void, ctx: *mut u8) -> i32 {
+    unsafe {
+        let f: extern "system" fn(*mut c_void, *mut u8) -> i32 = std::mem::transmute(O_GTC);
+        let r = f(h, ctx);
+        let base = EXE_BASE.load(Ordering::Relaxed);
+        if SUBMIT_TRACE.load(Ordering::Relaxed) && base != 0 {
+            if let Some(_g) = HookGuard::enter() {
+                watchdog_check_and_reset(base, "gtc");
+                let n = GTC_CNT.fetch_add(1, Ordering::Relaxed);
+                if n < 40 {
+                    let flags = if !ctx.is_null() && is_readable(ctx as usize, 4) {
+                        u32_at(ctx as usize)
+                    } else {
+                        0
+                    };
+                    log(&format!(
+                        "GetThreadContext#{n} h={:#x} ctxflags={flags:#x} ret={r} caller={}",
+                        h as usize,
+                        caller_rvas(1, 6)
+                    ));
+                }
+            }
+        }
+        r
+    }
+}
+
+extern "system" fn hk_sleep(ms: u32) {
+    unsafe {
+        let base = EXE_BASE.load(Ordering::Relaxed);
+        if SUBMIT_TRACE.load(Ordering::Relaxed) {
+            if let Some(_g) = HookGuard::enter() {
+                let n = SLEEP_CNT.fetch_add(1, Ordering::Relaxed);
+                if n < 40 {
+                    log(&format!("Sleep#{n} ms={ms} caller={}", caller_rvas(1, 6)));
+                }
+            }
+        }
+        let f: extern "system" fn(u32) = std::mem::transmute(O_SLEEP);
+        f(ms);
+        if SUBMIT_TRACE.load(Ordering::Relaxed) && base != 0 {
+            if let Some(_g) = HookGuard::enter() {
+                watchdog_check_and_reset(base, "sleep-after");
+            }
+        }
+    }
+}
+
+extern "system" fn hk_qpc(out: *mut i64) -> i32 {
+    unsafe {
+        let f: extern "system" fn(*mut i64) -> i32 = std::mem::transmute(O_QPC);
+        let r = f(out);
+        if SUBMIT_TRACE.load(Ordering::Relaxed) && IN_HOOK.with(|c| c.get()) == 0 {
+            QPC_CNT.fetch_add(1, Ordering::Relaxed);
+        }
+        r
+    }
+}
+
+extern "system" fn hk_gtick() -> u64 {
+    unsafe {
+        let f: extern "system" fn() -> u64 = std::mem::transmute(O_GTICK);
+        let r = f();
+        if SUBMIT_TRACE.load(Ordering::Relaxed) && IN_HOOK.with(|c| c.get()) == 0 {
+            GTICK_CNT.fetch_add(1, Ordering::Relaxed);
+        }
+        r
+    }
+}
+
+extern "system" fn hk_gsat(out: *mut i64) {
+    unsafe {
+        let f: extern "system" fn(*mut i64) = std::mem::transmute(O_GSAT);
+        f(out);
+        if SUBMIT_TRACE.load(Ordering::Relaxed) && IN_HOOK.with(|c| c.get()) == 0 {
+            GSAT_CNT.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -2012,6 +2591,20 @@ extern "system" fn hk_cocreate(
 
 extern "system" fn hk_mb(hwnd: *mut c_void, text: *const u8, cap: *const u8, ty: u32) -> i32 {
     unsafe {
+        // safety: if the submit window is still open when a MessageBox pops,
+        // close it and resume the background thread before anything else.
+        let mb_base = EXE_BASE.load(Ordering::Relaxed);
+        if SUBMIT_TRACE.swap(false, Ordering::SeqCst) {
+            if mb_base != 0 {
+                log_checksum_state(mb_base, "MB");
+            }
+            resume_bg_thread();
+            log(&format!(
+                "SUBMIT[WINDOW-CLOSE@MB] text=\"{}\" {}",
+                safe_cstr(text, 128),
+                if mb_base != 0 { format_tamper_state(mb_base) } else { String::new() }
+            ));
+        }
         let f: extern "system" fn(*mut c_void, *const u8, *const u8, u32) -> i32 =
             std::mem::transmute(O_MB);
         let t = safe_cstr(text, 512);
@@ -2128,6 +2721,69 @@ extern "system" fn veh(ep: *mut ExceptionPointers) -> i32 {
                 *efl |= 0x100;
             }
             return -1; // EXCEPTION_CONTINUE_EXECUTION
+        }
+        // stack-overflow forensics: identify recursion loop and faulting region
+        if rec.code == 0xc000_00fd {
+            if let Some(_g) = HookGuard::enter() {
+                let c = ctx_ptr as usize;
+                let rsp = *((c + 0x98) as *const usize);
+                let rip = *((c + 0xf8) as *const usize);
+                let teb = teb_ptr();
+                let sb = if is_readable(teb + 0x08, 8) { *((teb + 0x08) as *const usize) } else { 0 };
+                let sl = if is_readable(teb + 0x10, 8) { *((teb + 0x10) as *const usize) } else { 0 };
+                let base = EXE_BASE.load(Ordering::Relaxed);
+                let sz = EXE_SIZE.load(Ordering::Relaxed);
+                let mut mbi: Mbi = std::mem::zeroed();
+                let vq_ok = raw_virtual_query(rip as *const c_void, &mut mbi, std::mem::size_of::<Mbi>()) != 0;
+                let reg = if vq_ok {
+                    format!(
+                        "ripregion base={:#x} size={:#x} state={:#x} prot={:#x} ty={:#x}",
+                        mbi.base, mbi.region_size, mbi.state, mbi.protect, mbi.ty
+                    )
+                } else {
+                    String::from("ripregion <vq-fail>")
+                };
+                let mut rets = String::new();
+                let mut cnt = 0usize;
+                let mut a = rsp;
+                let scan_end = rsp.saturating_add(0x8000);
+                while a < scan_end && (sb == 0 || a < sb) {
+                    if (a & 7) == 0 && is_readable(a, 8) {
+                        let v = u64_at(a);
+                        if v >= base as u64 && v < (base + sz) as u64 {
+                            rets.push_str(&format!(" +{:#x}", v.wrapping_sub(base as u64)));
+                            cnt += 1;
+                            if cnt > 300 {
+                                break;
+                            }
+                        }
+                    }
+                    a += 8;
+                }
+                let code_hex = safe_hex(rip as *const u8, 32, 32);
+                log(&format!(
+                    "STACKOVF tid={:#x} rsp={rsp:#x} stackbase={sb:#x} stacklimit={sl:#x} used={:#x} {reg} faultrip=+{:#x} bytes={code_hex}",
+                    win_tid(),
+                    if sb > rsp { sb - rsp } else { 0 },
+                    if base != 0 && rip >= base { rip - base } else { rip }
+                ));
+                // resolve module names for faulting rip and the IAT call target
+                for (tag, probe) in [("fault", rip), ("iat", rip + 0x2b882 + 6)] {
+                    let mut mh: *mut c_void = std::ptr::null_mut();
+                    if GetModuleHandleExW(0x4, probe as *const u16, &mut mh) != 0 && !mh.is_null() {
+                        let mut name = [0u16; 512];
+                        let n = GetModuleFileNameW(mh, name.as_mut_ptr(), 512);
+                        log(&format!(
+                            "STACKOVF {}-module rip={probe:#x} -> {}",
+                            tag,
+                            String::from_utf16_lossy(&name[..n as usize])
+                        ));
+                    } else {
+                        log(&format!("STACKOVF {tag}-module rip={probe:#x} -> <unknown>"));
+                    }
+                }
+                log(&format!("STACKOVF rets[{cnt}]={rets}"));
+            }
         }
         if rec.code != 0x8000_0001
             && rec.code != 0x8000_0004
@@ -2529,7 +3185,7 @@ unsafe fn init_once() {
     if INIT_ACTIVE.swap(true, Ordering::SeqCst) {
         return;
     }
-    IN_HOOK.with(|c| c.set(true));
+    IN_HOOK.with(|c| c.set(unsafe { GetTickCount() } as u64));
 
     let mut self_mbi: Mbi = std::mem::zeroed();
     if VirtualQuery(
@@ -2569,6 +3225,12 @@ unsafe fn init_once() {
         }
     }
 
+    if let Ok(m) = std::env::var("VC_SUBMIT_MODE") {
+        if let Ok(v) = m.trim().parse::<usize>() {
+            SUBMIT_MODE.store(v, Ordering::SeqCst);
+        }
+    }
+
     let module = GetModuleHandleA(std::ptr::null()) as usize;
     if module != 0 {
         EXE_BASE.store(module, Ordering::Relaxed);
@@ -2605,10 +3267,33 @@ unsafe fn init_once() {
             std::ptr::addr_of_mut!(O_VP),
         );
         log(&format!("VirtualProtect trampoline armed: {vp_ok}"));
+        // submit-window API tracers (diagnostic, SUBMIT_TRACE-gated)
+        let mut tracer_ok = 0usize;
+        for (name, hook, out_ptr) in [
+            ("VirtualQuery", hk_vq as *const () as u64, std::ptr::addr_of_mut!(O_VQ)),
+            ("GetThreadContext", hk_gtc as *const () as u64, std::ptr::addr_of_mut!(O_GTC)),
+            ("Sleep", hk_sleep as *const () as u64, std::ptr::addr_of_mut!(O_SLEEP)),
+            ("QueryPerformanceCounter", hk_qpc as *const () as u64, std::ptr::addr_of_mut!(O_QPC)),
+            ("GetTickCount64", hk_gtick as *const () as u64, std::ptr::addr_of_mut!(O_GTICK)),
+            ("GetSystemTimeAsFileTime", hk_gsat as *const () as u64, std::ptr::addr_of_mut!(O_GSAT)),
+        ] {
+            if crate::dmaspoof::install_trampoline_into(b"kernelbase.dll\0", name, hook, out_ptr) {
+                tracer_ok += 1;
+            }
+        }
+        log(&format!("Submit-window API tracers armed: {tracer_ok}/6"));
+        let ntdll = GetModuleHandleA(b"ntdll.dll\0".as_ptr());
+        if !ntdll.is_null() {
+            let p = GetProcAddress(ntdll, b"NtQueryInformationThread\0".as_ptr());
+            if !p.is_null() {
+                O_NTQIT = p as usize;
+            }
+        }
+        log(&format!("NtQueryInformationThread resolved: {}", O_NTQIT != 0));
         crate::dmaspoof::install_memcmp_inline();
     }
 
-    IN_HOOK.with(|c| c.set(false));
+    IN_HOOK.with(|c| c.set(0));
     TRACE_ACTIVE.store(true, Ordering::SeqCst);
     INIT_DONE.store(true, Ordering::Release);
 }
