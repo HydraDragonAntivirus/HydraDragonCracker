@@ -34,6 +34,7 @@ static SELF_SIZE: AtomicUsize = AtomicUsize::new(0);
 static O_MEMCMP: AtomicUsize = AtomicUsize::new(0);
 static MEMCMP_POST_CNT: AtomicUsize = AtomicUsize::new(0);
 static BCRYPT_CRYPTO_CNT: AtomicUsize = AtomicUsize::new(0);
+static BCRYPT_HASH_LOG_CNT: AtomicUsize = AtomicUsize::new(0);
 static SHARD_UNLOCK_CNT: AtomicUsize = AtomicUsize::new(0);
 static SHARD_LOG_CNT: AtomicUsize = AtomicUsize::new(0);
 static VP_OTHER_CNT: AtomicUsize = AtomicUsize::new(0);
@@ -266,6 +267,99 @@ unsafe fn is_readable(addr: usize, len: usize) -> bool {
     };
     let reg_end = mbi.base.saturating_add(mbi.region_size);
     addr >= mbi.base && end <= reg_end
+}
+
+unsafe fn is_writable(addr: usize, len: usize) -> bool {
+    if addr < 0x10000 || addr >= 0x7fff_ffff_ffff {
+        return false;
+    }
+    if len == 0 {
+        return true;
+    }
+    let mut mbi: Mbi = std::mem::zeroed();
+    if VirtualQuery(addr as *const c_void, &mut mbi, std::mem::size_of::<Mbi>()) == 0 {
+        return false;
+    }
+    let prot = mbi.protect & 0xff;
+    if mbi.state != 0x1000
+        || (mbi.protect & 0x100) != 0
+        || !matches!(prot, 0x04 | 0x08 | 0x40 | 0x80)
+    {
+        return false;
+    }
+    let end = match addr.checked_add(len) {
+        Some(v) => v,
+        None => return false,
+    };
+    let reg_end = mbi.base.saturating_add(mbi.region_size);
+    addr >= mbi.base && end <= reg_end
+}
+
+unsafe fn format_tamper_state(base: usize) -> String {
+    if base == 0 {
+        return String::new();
+    }
+    let canaries = if is_readable(base + 0xad0bc, 24) {
+        let mut parts = [
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ];
+        for (idx, p) in parts.iter_mut().enumerate() {
+            let v = *((base + 0xad0bc + idx * 4) as *const u32);
+            *p = format!("{v:#x}");
+        }
+        parts.join(",")
+    } else {
+        String::from("<unreadable>")
+    };
+    let mask = if is_readable(base + 0xae590, 8) {
+        *((base + 0xae590) as *const u64)
+    } else {
+        0
+    };
+    let score = if is_readable(base + 0xada40, 4) {
+        *((base + 0xada40) as *const u32)
+    } else {
+        0
+    };
+    let canary_ptr = if is_readable(base + 0xadec0, 8) {
+        *((base + 0xadec0) as *const usize)
+    } else {
+        0
+    };
+    let cval = if canary_ptr != 0 && is_readable(canary_ptr, 4) {
+        *(canary_ptr as *const u32)
+    } else {
+        0
+    };
+    let env_flags = safe_hex((base + 0xade50) as *const u8, 10, 10);
+    let mut tls_arr: usize = 0;
+    core::arch::asm!(
+        "mov {}, gs:[0x58]",
+        out(reg) tls_arr,
+        options(nostack, readonly, preserves_flags)
+    );
+    let tls0 = if tls_arr != 0 && is_readable(tls_arr, 8) {
+        *(tls_arr as *const usize)
+    } else {
+        0
+    };
+    let (tls_1c, tls_20, tls_48) = if tls0 != 0 && is_readable(tls0 + 0x1c, 0x34) {
+        (
+            *((tls0 + 0x1c) as *const u32),
+            *((tls0 + 0x20) as *const u32),
+            *((tls0 + 0x48) as *const u64),
+        )
+    } else {
+        (0, 0, 0)
+    };
+    format!(
+        " canaries=[{canaries}] mask={mask:#x} score={score} cptr={canary_ptr:#x}({cval:#x}) tls=[1c={tls_1c:#x},20={tls_20:#x},48={tls_48:#x}] env=[{env_flags}]"
+    )
 }
 
 unsafe fn safe_cstr(p: *const u8, max: usize) -> String {
@@ -630,27 +724,29 @@ extern "system" fn hk_bcrypt_create_hash(
         ) -> i32 = std::mem::transmute(O_BCRYPT_CREATE_HASH);
         let st = f(h_alg, ph_hash, hash_obj, cb_hash_obj, secret, cb_secret, flags);
         BCRYPT_CRYPTO_CNT.fetch_add(1, Ordering::Relaxed);
-        if let Some(_g) = HookGuard::enter() {
-            let hval = if !ph_hash.is_null() && is_readable(ph_hash as usize, 8) {
-                *ph_hash as usize
-            } else {
-                0
-            };
-            let sec_hex = if !secret.is_null() && cb_secret > 0 {
-                safe_hex(secret, cb_secret as usize, 256)
-            } else {
-                String::new()
-            };
-            let sec_asc = if !secret.is_null() && cb_secret > 0 {
-                safe_ascii(secret, cb_secret as usize, 128)
-            } else {
-                String::new()
-            };
-            log(&format!(
-                "BCryptCreateHash hAlg={:#x} hHash={hval:#x} cbSecret={cb_secret} secretHex={sec_hex} secretAsc=\"{sec_asc}\" flags={flags:#x} st={st:#010x} caller={}",
-                h_alg as usize,
-                caller_rvas(1, 6)
-            ));
+        if BCRYPT_HASH_LOG_CNT.fetch_add(1, Ordering::Relaxed) < 120 {
+            if let Some(_g) = HookGuard::enter() {
+                let hval = if !ph_hash.is_null() && is_readable(ph_hash as usize, 8) {
+                    *ph_hash as usize
+                } else {
+                    0
+                };
+                let sec_hex = if !secret.is_null() && cb_secret > 0 {
+                    safe_hex(secret, cb_secret as usize, 256)
+                } else {
+                    String::new()
+                };
+                let sec_asc = if !secret.is_null() && cb_secret > 0 {
+                    safe_ascii(secret, cb_secret as usize, 128)
+                } else {
+                    String::new()
+                };
+                log(&format!(
+                    "BCryptCreateHash hAlg={:#x} hHash={hval:#x} cbSecret={cb_secret} secretHex={sec_hex} secretAsc=\"{sec_asc}\" flags={flags:#x} st={st:#010x} caller={}",
+                    h_alg as usize,
+                    caller_rvas(1, 6)
+                ));
+            }
         }
         st
     }
@@ -666,14 +762,16 @@ extern "system" fn hk_bcrypt_hash_data(
         let f: extern "system" fn(*mut c_void, *const u8, u32, u32) -> i32 =
             std::mem::transmute(O_BCRYPT_HASH_DATA);
         BCRYPT_CRYPTO_CNT.fetch_add(1, Ordering::Relaxed);
-        if let Some(_g) = HookGuard::enter() {
-            let hex = safe_hex(inp, cb_in as usize, 256);
-            let asc = safe_ascii(inp, cb_in as usize, 256);
-            log(&format!(
-                "BCryptHashData hHash={:#x} cbIn={cb_in} hex={hex} asc=\"{asc}\" flags={flags:#x} caller={}",
-                h_hash as usize,
-                caller_rvas(1, 6)
-            ));
+        if BCRYPT_HASH_LOG_CNT.fetch_add(1, Ordering::Relaxed) < 120 {
+            if let Some(_g) = HookGuard::enter() {
+                let hex = safe_hex(inp, cb_in as usize, 256);
+                let asc = safe_ascii(inp, cb_in as usize, 256);
+                log(&format!(
+                    "BCryptHashData hHash={:#x} cbIn={cb_in} hex={hex} asc=\"{asc}\" flags={flags:#x} caller={}",
+                    h_hash as usize,
+                    caller_rvas(1, 6)
+                ));
+            }
         }
         f(h_hash, inp, cb_in, flags)
     }
@@ -690,13 +788,15 @@ extern "system" fn hk_bcrypt_finish_hash(
             std::mem::transmute(O_BCRYPT_FINISH_HASH);
         let st = f(h_hash, out, cb_out, flags);
         BCRYPT_CRYPTO_CNT.fetch_add(1, Ordering::Relaxed);
-        if let Some(_g) = HookGuard::enter() {
-            let hex = safe_hex(out, cb_out as usize, 128);
-            log(&format!(
-                "BCryptFinishHash hHash={:#x} cbOut={cb_out} out={hex} flags={flags:#x} st={st:#010x} caller={}",
-                h_hash as usize,
-                caller_rvas(1, 6)
-            ));
+        if BCRYPT_HASH_LOG_CNT.fetch_add(1, Ordering::Relaxed) < 120 {
+            if let Some(_g) = HookGuard::enter() {
+                let hex = safe_hex(out, cb_out as usize, 128);
+                log(&format!(
+                    "BCryptFinishHash hHash={:#x} cbOut={cb_out} out={hex} flags={flags:#x} st={st:#010x} caller={}",
+                    h_hash as usize,
+                    caller_rvas(1, 6)
+                ));
+            }
         }
         st
     }
@@ -1627,8 +1727,8 @@ extern "system" fn hk_virtual_protect(
 
         if let Some(_g) = HookGuard::enter() {
             let base = EXE_BASE.load(Ordering::Relaxed);
-            let obj_ptr = if base != 0 && is_readable(base + 0x3fab0, 8) {
-                *((base + 0x3fab0) as *const usize)
+            let obj_ptr = if base != 0 && is_readable(base + 0xadd80, 8) {
+                *((base + 0xadd80) as *const usize)
             } else {
                 0
             };
@@ -1649,22 +1749,72 @@ extern "system" fn hk_virtual_protect(
                     capture_shard_pages(obj_ptr);
                 }
                 if TRACE_ACTIVE.load(Ordering::Relaxed) || new_prot == 0x01 {
-                    let c = VP_OBJ_CNT.fetch_add(1, Ordering::Relaxed);
-                    if c < 200 {
-                        let dump = if ret != 0 && new_prot == 0x04 {
+                    let callers = caller_rvas(1, 6);
+                    let is_submit = callers.contains("+0x86e")
+                        || callers.contains("+0x872")
+                        || callers.contains("+0x56dd");
+                    let should_log =
+                        is_submit || VP_OBJ_CNT.fetch_add(1, Ordering::Relaxed) < 10;
+                    if should_log {
+                        let mut extra = if ret != 0 && new_prot == 0x04 {
                             let hex = safe_hex(obj_ptr as *const u8, 0x100, 0x100);
                             let asc = safe_ascii(obj_ptr as *const u8, 0x100, 0x100);
                             format!(" dump0x100={hex} asc=\"{asc}\"")
                         } else {
                             String::new()
                         };
+                        if is_submit && base != 0 {
+                            let msg = safe_cstr((base + 0xad8a0) as *const u8, 256);
+                            let plen = if is_readable(base + 0xadca0, 4) {
+                                *((base + 0xadca0) as *const u32)
+                            } else {
+                                0
+                            };
+                            let wflag = if is_readable(base + 0xadb80, 4) {
+                                *((base + 0xadb80) as *const u32)
+                            } else {
+                                0
+                            };
+                            extra.push_str(&format!(
+                                " resMsg=\"{msg}\" pwd_len={plen} wrong_flag={wflag:#x}"
+                            ));
+                        }
+                        if base != 0 {
+                            extra.push_str(&format_tamper_state(base));
+                        }
                         log(&format!(
-                            "VirtualProtect[OBJ] addr={a:#x} size={size:#x} new={new_prot:#x} old={old_val:#x} obj={obj_ptr:#x} ret={ret} caller={}{dump}",
-                            caller_rvas(1, 5)
+                            "VirtualProtect[OBJ] addr={a:#x} size={size:#x} new={new_prot:#x} old={old_val:#x} obj={obj_ptr:#x} ret={ret} caller={callers}{extra}"
                         ));
+                        if is_submit && callers.contains("+0x86e62") && new_prot == 0x04 && base != 0
+                        {
+                            for i in 0..6 {
+                                let p = base + 0xad0bc + i * 4;
+                                if is_writable(p, 4) {
+                                    *(p as *mut u32) = 0x7b91_e24c;
+                                }
+                            }
+                            let canary_ptr = if is_readable(base + 0xadec0, 8) {
+                                *((base + 0xadec0) as *const usize)
+                            } else {
+                                0
+                            };
+                            if canary_ptr != 0 && is_writable(canary_ptr, 4) {
+                                *(canary_ptr as *mut u32) = 0x7b91_e24c;
+                            }
+                            if is_writable(base + 0xae590, 8) {
+                                *((base + 0xae590) as *mut u64) = 0;
+                            }
+                            if is_writable(base + 0xada40, 4) {
+                                *((base + 0xada40) as *mut u32) = 0;
+                            }
+                            if is_writable(base + 0xade50, 10) {
+                                core::ptr::write_bytes((base + 0xade50) as *mut u8, 0, 10);
+                            }
+                            log("Submit[CLEANED] reset canaries/mask/score/env before 0x077D80");
+                        }
                     }
                 }
-            } else if TRACE_ACTIVE.load(Ordering::Relaxed) && ret != 0 && new_prot == 0x04 {
+            } else if TRACE_ACTIVE.load(Ordering::Relaxed) && ret != 0 && (new_prot == 0x04 || new_prot == 0x02) {
                 let mut shard_idx: Option<usize> = None;
                 for i in 0..8 {
                     let sp = SHARD_PAGES[i].load(Ordering::Relaxed);
@@ -1674,15 +1824,23 @@ extern "system" fn hk_virtual_protect(
                     }
                 }
                 if let Some(si) = shard_idx {
-                    SHARD_UNLOCK_CNT.fetch_add(1, Ordering::Relaxed);
-                    let slog = SHARD_LOG_CNT.fetch_add(1, Ordering::Relaxed);
-                    if slog < 200 {
-                        let hex = safe_hex(page as *const u8, 0x40, 0x40);
-                        let asc = safe_ascii(page as *const u8, 0x40, 0x40);
-                        log(&format!(
-                            "VirtualProtect[SHARD#{si}] addr={a:#x} size={size:#x} new={new_prot:#x} old={old_val:#x} caller={} dump64={hex} asc=\"{asc}\"",
-                            caller_rvas(1, 5)
-                        ));
+                    let callers = caller_rvas(1, 6);
+                    let is_typing = callers.contains("+0x4f26c")
+                        || callers.contains("+0x4f239")
+                        || callers.contains("+0x86d53")
+                        || callers.contains("+0x87225")
+                        || callers.contains("+0x8688e")
+                        || callers.contains("+0x8682e");
+                    if !is_typing {
+                        SHARD_UNLOCK_CNT.fetch_add(1, Ordering::Relaxed);
+                        let slog = SHARD_LOG_CNT.fetch_add(1, Ordering::Relaxed);
+                        if slog < 200 {
+                            let hex = safe_hex(page as *const u8, 0x40, 0x40);
+                            let asc = safe_ascii(page as *const u8, 0x40, 0x40);
+                            log(&format!(
+                                "VirtualProtect[SHARD#{si}] addr={a:#x} size={size:#x} new={new_prot:#x} old={old_val:#x} caller={callers} dump64={hex} asc=\"{asc}\""
+                            ));
+                        }
                     }
                 } else if size <= 0x10000 {
                     let c = VP_OTHER_CNT.fetch_add(1, Ordering::Relaxed);
@@ -1980,9 +2138,20 @@ extern "system" fn veh(ep: *mut ExceptionPointers) -> i32 {
                 let rip = *((ctx_ptr as usize + 0xf8) as *const usize);
                 let base = EXE_BASE.load(Ordering::Relaxed);
                 let rva = if base != 0 && rip >= base { rip - base } else { rip };
+                let tamper = if rec.code == 0xe0cf_1337 {
+                    format_tamper_state(base)
+                } else {
+                    String::new()
+                };
                 log(&format!(
-                    "EXC code={:#010x} rip={rip:#x} (+{rva:#x}) addr={:#x} info0={:#x} info1={:#x}",
-                    rec.code, rec.address as usize, rec.info[0], rec.info[1]
+                    "EXC code={:#010x} rip={rip:#x} (+{rva:#x}) addr={:#x} nparams={} info0={:#x} info1={:#x} caller={}{}",
+                    rec.code,
+                    rec.address as usize,
+                    rec.num_params,
+                    rec.info[0],
+                    rec.info[1],
+                    caller_rvas(0, 12),
+                    tamper
                 ));
             }
         }
@@ -2414,6 +2583,28 @@ unsafe fn init_once() {
         log("[IAT hooks disabled (anti Code 67)]");
 
         crate::dmaspoof::install();
+        let mut bc_ok = 0usize;
+        for (name, hook, out_ptr) in [
+            ("BCryptOpenAlgorithmProvider", hk_bcrypt_open_alg as *const () as u64, std::ptr::addr_of_mut!(O_BCRYPT_OPEN_ALG)),
+            ("BCryptSetProperty", hk_bcrypt_set_prop as *const () as u64, std::ptr::addr_of_mut!(O_BCRYPT_SET_PROP)),
+            ("BCryptCreateHash", hk_bcrypt_create_hash as *const () as u64, std::ptr::addr_of_mut!(O_BCRYPT_CREATE_HASH)),
+            ("BCryptHashData", hk_bcrypt_hash_data as *const () as u64, std::ptr::addr_of_mut!(O_BCRYPT_HASH_DATA)),
+            ("BCryptFinishHash", hk_bcrypt_finish_hash as *const () as u64, std::ptr::addr_of_mut!(O_BCRYPT_FINISH_HASH)),
+            ("BCryptGenerateSymmetricKey", hk_bcrypt_gen_sym_key as *const () as u64, std::ptr::addr_of_mut!(O_BCRYPT_GEN_KEY)),
+            ("BCryptDecrypt", hk_bcrypt_decrypt as *const () as u64, std::ptr::addr_of_mut!(O_BCRYPT_DECRYPT)),
+        ] {
+            if crate::dmaspoof::install_trampoline_into(b"bcrypt.dll\0", name, hook, out_ptr) {
+                bc_ok += 1;
+            }
+        }
+        log(&format!("BCrypt trampoline hooks armed: {bc_ok}/7"));
+        let vp_ok = crate::dmaspoof::install_trampoline_into(
+            b"kernelbase.dll\0",
+            "VirtualProtect",
+            hk_virtual_protect as *const () as u64,
+            std::ptr::addr_of_mut!(O_VP),
+        );
+        log(&format!("VirtualProtect trampoline armed: {vp_ok}"));
         crate::dmaspoof::install_memcmp_inline();
     }
 
@@ -2465,15 +2656,17 @@ pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
     if TRACE_ACTIVE.load(Ordering::Relaxed) && INIT_DONE.load(Ordering::Relaxed) {
         if let Some(_g) = HookGuard::enter() {
             if let Some(caller_rva) = first_exe_caller_rva() {
-                let count = MEMCMP_POST_CNT.fetch_add(1, Ordering::Relaxed);
-                if count < 500 {
-                    let ah = safe_hex(a, n, 64);
-                    let bh = safe_hex(b, n, 64);
-                    let aa = safe_ascii(a, n, 64);
-                    let ba = safe_ascii(b, n, 64);
-                    log(&format!(
-                        "memcmp[POST] caller=+{caller_rva:#x} n={n} ret={r} a={ah}(\"{aa}\") b={bh}(\"{ba}\")"
-                    ));
+                if caller_rva >= 0x4d000 {
+                    let count = MEMCMP_POST_CNT.fetch_add(1, Ordering::Relaxed);
+                    if count < 500 {
+                        let ah = safe_hex(a, n, 64);
+                        let bh = safe_hex(b, n, 64);
+                        let aa = safe_ascii(a, n, 64);
+                        let ba = safe_ascii(b, n, 64);
+                        log(&format!(
+                            "memcmp[POST] caller=+{caller_rva:#x} n={n} ret={r} a={ah}(\"{aa}\") b={bh}(\"{ba}\")"
+                        ));
+                    }
                 }
             }
         }

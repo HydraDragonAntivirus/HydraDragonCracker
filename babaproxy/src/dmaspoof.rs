@@ -563,6 +563,7 @@ pub static T_MBA: AtomicUsize = AtomicUsize::new(0);
 
 static OPENPROC_LOG_CNT: AtomicUsize = AtomicUsize::new(0);
 static QFPIN_LOG_CNT: AtomicUsize = AtomicUsize::new(0);
+static DMA_LOG_CNT: AtomicUsize = AtomicUsize::new(0);
 const FAKE_PARENT_HANDLE: usize = 0x0000_0000_DEAD_1337;
 
 pub unsafe fn resolve_mod(dll: &[u8]) -> *mut c_void {
@@ -607,32 +608,62 @@ fn is_dma_key_name(lower: &str) -> bool {
     lower.contains("dmasecurity") || lower.contains("iommu")
 }
 
+unsafe fn prepare_trampoline(module: *mut c_void, name: &str) -> Option<(usize, usize)> {
+    let mut nb: Vec<u8> = name.as_bytes().to_vec();
+    nb.push(0);
+    let raw = GetProcAddress(module, nb.as_ptr()) as usize;
+    if raw == 0 {
+        log_msg(&format!("{name}: export not found"));
+        return None;
+    }
+    let p = resolve_export_target(raw as *mut u8) as usize;
+    if p == 0 {
+        log_msg(&format!("{name}: resolve_export_target returned 0"));
+        return None;
+    }
+    let Some(tramp) = make_trampoline(p as *mut u8) else {
+        log_msg(&format!("{name}: trampoline failed"));
+        return None;
+    };
+    Some((p, tramp as usize))
+}
+
+unsafe fn commit_trampoline_patch(p: usize, hook: u64) {
+    let old = protect_rw(p, 16);
+    write_jmp_patch(p, hook);
+    restore_prot(p, 16, old);
+}
+
 unsafe fn install_trampoline_hook(
     module: *mut c_void,
     name: &str,
     hook: u64,
     slot: &AtomicUsize,
 ) -> bool {
-    let mut nb: Vec<u8> = name.as_bytes().to_vec();
-    nb.push(0);
-    let raw = GetProcAddress(module, nb.as_ptr()) as usize;
-    if raw == 0 {
-        log_msg(&format!("{name}: export not found"));
-        return false;
-    }
-    let p = resolve_export_target(raw as *mut u8) as usize;
-    if p == 0 {
-        log_msg(&format!("{name}: resolve_export_target returned 0"));
-        return false;
-    }
-    let Some(tramp) = make_trampoline(p as *mut u8) else {
-        log_msg(&format!("{name}: trampoline failed"));
+    let Some((p, tramp)) = prepare_trampoline(module, name) else {
         return false;
     };
-    slot.store(tramp as usize, Ordering::SeqCst);
-    let old = protect_rw(p, 16);
-    write_jmp_patch(p, hook);
-    restore_prot(p, 16, old);
+    slot.store(tramp, Ordering::SeqCst);
+    commit_trampoline_patch(p, hook);
+    true
+}
+
+pub unsafe fn install_trampoline_into(
+    dll: &[u8],
+    name: &str,
+    hook: u64,
+    out_tramp: *mut usize,
+) -> bool {
+    let module = resolve_mod(dll);
+    if module.is_null() {
+        log_msg(&format!("{name}: module not loaded"));
+        return false;
+    }
+    let Some((p, tramp)) = prepare_trampoline(module, name) else {
+        return false;
+    };
+    core::ptr::write_volatile(out_tramp, tramp);
+    commit_trampoline_patch(p, hook);
     true
 }
 
@@ -659,7 +690,9 @@ unsafe fn write_spoofed_dma_dword(
         0
     };
     SPOOF_FIRED.store(true, Ordering::SeqCst);
-    log_msg(&format!("DmaProtectionStatus -> 1 (spoofed, {label}, r={r})"));
+    if DMA_LOG_CNT.fetch_add(1, Ordering::Relaxed) < 12 {
+        log_msg(&format!("DmaProtectionStatus -> 1 (spoofed, {label}, r={r})"));
+    }
     r
 }
 
@@ -700,7 +733,9 @@ unsafe extern "system" fn hk_reg_open_w(
     let r = f(hkey, subkey, opts, sam, out);
     if r == 0 && !out.is_null() && is_dma_key_name(&u16_to_string(subkey, 300).to_lowercase()) {
         remember_fake_key_handle(*out as usize);
-        log_msg("RegOpenKeyExW(DmaSecurity) tracked");
+        if DMA_LOG_CNT.fetch_add(1, Ordering::Relaxed) < 12 {
+            log_msg("RegOpenKeyExW(DmaSecurity) tracked");
+        }
     }
     r
 }
@@ -716,7 +751,9 @@ unsafe extern "system" fn hk_reg_open_a(
     let r = f(hkey, subkey, opts, sam, out);
     if r == 0 && !out.is_null() && is_dma_key_name(&u8_to_string(subkey, 300).to_lowercase()) {
         remember_fake_key_handle(*out as usize);
-        log_msg("RegOpenKeyExA(DmaSecurity) tracked");
+        if DMA_LOG_CNT.fetch_add(1, Ordering::Relaxed) < 12 {
+            log_msg("RegOpenKeyExA(DmaSecurity) tracked");
+        }
     }
     r
 }
@@ -786,10 +823,12 @@ unsafe extern "system" fn hk_openproc(access: u32, inherit: i32, pid: u32) -> *m
     if h.is_null() && SPOOF_FIRED.load(Ordering::SeqCst) {
         if let Some(exp_pid) = get_explorer_pid() {
             h = f(access, inherit, exp_pid);
-            log_msg(&format!(
-                "OpenProcess failed -> real explorer.exe pid={exp_pid:#x} handle={:x}",
-                h as usize
-            ));
+            if DMA_LOG_CNT.fetch_add(1, Ordering::Relaxed) < 12 {
+                log_msg(&format!(
+                    "OpenProcess failed -> real explorer.exe pid={exp_pid:#x} handle={:x}",
+                    h as usize
+                ));
+            }
         }
     }
     h
