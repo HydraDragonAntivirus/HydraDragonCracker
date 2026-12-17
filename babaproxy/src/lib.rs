@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 mod dmaspoof;
@@ -193,6 +193,14 @@ static mut O_BTE: usize = 0;
 static mut O_NTCT: usize = 0;
 static mut O_VERIFY_RET: usize = 0;
 
+// ---- per-char check oracle (hk_charchk) ----
+// hook at exe_base+0x86BEB (right after `call 0x140056260` in the per-char
+// verify loop): capture rbx=char index, rdx=candidate char, al=check result
+// entry format: (round<<32) | (al<<24) | (ch<<8) | idx
+static CHARCHK_RING: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+static CHARCHK_ROUND: AtomicU64 = AtomicU64::new(0);
+static SOLVE_ACTIVE: AtomicU64 = AtomicU64::new(0);
+
 /// ntdll!NtCreateThreadEx hook: grow exe-spawned worker stacks
 /// (deep devirt recursion overflows 1MB stacks and kills the process).
 extern "system" fn hk_ntct(
@@ -290,6 +298,48 @@ unsafe extern "system" fn hk_verify_ret() {
             );
         }
     }
+}
+
+/// Per-char check oracle hook, entered via `jmp` at exe_base+0x86BEB.
+/// On entry: rbx = candidate index, rdx = candidate char, al = check result.
+/// Original overwritten 12 bytes: test al,al; movzx esi,sil; cmovne esi,ebp;
+/// inc rbx. We re-execute them, then jump to exe_base+0x86BF7 (cmp rbx,rdi)
+/// so the original loop continues (cmp/jl bytes preserved by the 12-byte patch).
+/// Naked: no prologue — rsp must be preserved exactly (verify reads
+/// the candidate copy at [rsp+rbx+0x48]).
+#[unsafe(naked)]
+unsafe extern "system" fn hk_charchk() {
+    std::arch::naked_asm!(
+            // ---- capture into ring ----
+            "movzx r10d, al",                        // r10 = al
+            "shl r10, 24",                           // bits 24-31
+            "movzx r11d, dl",                        // ch
+            "shl r11, 8",                            // bits 8-15
+            "or r10, r11",
+            "mov r9, rbx",
+            "and r9, 0xFF",                          // idx bits 0-7
+            "or r10, r9",
+            "mov r9d, dword ptr [rip + {round_id}]", // round id (low 32 bits)
+            "shl r9, 32",                            // bits 32+
+            "or r10, r9",
+            "lea r11, [rip + {ring}]",
+            "mov rax, rbx",
+            "and rax, 15",                           // slot = idx & 15
+            "mov [r11 + rax*8], r10",
+            // ---- re-execute the overwritten instructions ----
+            "shr r10, 24",                           // recover al
+            "movzx eax, r10b",                       // restore al
+            "test al, al",
+            "movzx esi, sil",
+            "cmovne esi, ebp",
+            "inc rbx",
+            // ---- back to preserved cmp rbx,rdi / jl ----
+            "mov r11, {cont}",
+            "jmp r11",
+            cont = const (0x140086BF7u64),
+            round_id = sym CHARCHK_ROUND,
+            ring = sym CHARCHK_RING,
+        );
 }
 /// (vcruntime140 inner loop) does not overflow 1MB and kill the process.
 extern "system" fn hk_ct(
@@ -647,8 +697,8 @@ unsafe fn dump_arena_suspended(dir: &str, tag: &str, base: usize) {
         std::mem::transmute(VQ_SNAP.load(Ordering::SeqCst))
     } else {
         std::mem::transmute(GetProcAddress(
-            GetModuleHandleA(b"kernel32.dll ".as_ptr()),
-            b"VirtualQuery ".as_ptr(),
+            GetModuleHandleA(b"kernel32.dll".as_ptr()),
+            b"VirtualQuery".as_ptr(),
         ))
     };
     let out_file = match std::fs::File::create(&dump_path) {
@@ -3187,6 +3237,22 @@ unsafe fn post_key_seq(hwnd: *mut c_void, ch: u8) {
     f(hwnd, 0x101, vk as usize, 0xC0000001u32 as isize);
 }
 
+unsafe fn send_char_sync(hwnd: *mut c_void, ch: u32) {
+    let sm = u32_fn(b"SendMessageW\0");
+    if sm == 0 { return; }
+    let f: unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize = std::mem::transmute(sm);
+    f(hwnd, 0x102, ch as usize, 1);
+}
+
+unsafe fn send_key_seq_sync(hwnd: *mut c_void, vk: u8) {
+    let sm = u32_fn(b"SendMessageW\0");
+    if sm == 0 { return; }
+    let f: unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize = std::mem::transmute(sm);
+    f(hwnd, 0x100, vk as usize, 1);
+    f(hwnd, 0x102, vk as usize, 1);
+    f(hwnd, 0x101, vk as usize, 0xC0000001u32 as isize);
+}
+
 unsafe fn win_info(hwnd: *mut c_void, base: usize) -> String {
     let gcn = u32_fn(b"GetClassNameA\0");
     let gwt = u32_fn(b"GetWindowTextA\0");
@@ -3288,7 +3354,7 @@ unsafe fn start_driver() {
                 log(&format!(
                     "STATE plen={plen} fE9={fe9:#x} wrong={wrong:#x} copy90={copy:?} res={res:?}"
                 ));
-                if plen != 0 {
+                if plen != 0 && SOLVE_ACTIVE.load(Ordering::SeqCst) == 0 {
                     // LIVE artifact dump while the check state is fresh
                     let rd = |va: usize, n: usize| -> Vec<u8> {
                         if unsafe { is_readable(va, n) } {
@@ -3421,6 +3487,31 @@ unsafe fn start_driver() {
                     "CMD chars {text:?} -> plen={}",
                     unsafe { read_u32_g(base, 0xadca0) }
                 ));
+            } else if let Some(text) = cmd.strip_prefix("schars ") {
+                let arm = if base != 0 && is_writable(base + 0xadb80, 4) {
+                    *((base + 0xadb80) as *mut u32) = 1;
+                    true
+                } else { false };
+                for ch in text.bytes() {
+                    unsafe { send_char_sync(hwnd, ch as u32) };
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                log(&format!(
+                    "CMD schars {text:?} arm={arm} -> plen={} wrong={:#x} fE9={:#x}",
+                    unsafe { read_u32_g(base, 0xadca0) },
+                    unsafe { read_u32_g(base, 0xadb80) },
+                    unsafe { read_u8_g(base, 0xad9e9) }
+                ));
+            } else if cmd == "senter" {
+                unsafe { send_key_seq_sync(hwnd, 13) };
+                log("CMD senter sent");
+            } else if cmd == "arm" {
+                let ok = if base != 0 && is_writable(base + 0xadb80, 4) {
+                    *((base + 0xadb80) as *mut u32) = 1;
+                    true
+                } else { false };
+                log(&format!("CMD arm -> {ok} wrong={:#x}", unsafe { read_u32_g(base, 0xadb80) }));
             } else if let Some(k) = cmd.strip_prefix("key ") {
                 if let Ok(vk) = k.trim().parse::<u8>() {
                     unsafe { post_key_seq(hwnd, vk) };
@@ -3696,6 +3787,8 @@ unsafe fn start_driver() {
                         log(&format!("DUMPINPUT +{off:x} unreadable"));
                     }
                 }
+            } else if cmd == "solve" {
+                solve_run(hwnd, base);
             } else if cmd == "trace on" {
                 TRACE_ACTIVE.store(true, Ordering::SeqCst);
                 log("CMD trace ON");
@@ -3708,6 +3801,127 @@ unsafe fn start_driver() {
             let _ = std::fs::write(per_process_cmd_path(), "");
         }
     });
+}
+
+/// Latin-square per-char brute force using the charchk oracle.
+/// The crackme accepts only ONE WM_CHAR per batch, so each character is sent
+/// individually and confirmed by watching plen (0xADCA0) increment; retries
+/// until it does. Each round types an 8-char candidate where position i gets
+/// charset[(r+i)%94]; after 94 rounds every position has been tested with
+/// every character. The hook at 0x86BEB records (idx, ch, al) per round.
+unsafe fn type_one(hwnd: *mut c_void, base: usize, c: u8) {
+    for _ in 0..6 {
+        let p0 = unsafe { read_u32_g(base, 0xadca0) };
+        if p0 == 0xFFFF_FFFF {
+            return;
+        }
+        unsafe { send_char_sync(hwnd, c as u32) };
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        if unsafe { read_u32_g(base, 0xadca0) } == p0 + 1 {
+            return;
+        }
+    }
+}
+
+unsafe fn clear_field(hwnd: *mut c_void, base: usize) {
+    for _ in 0..40 {
+        let plen = unsafe { read_u32_g(base, 0xadca0) };
+        if plen == 0 || plen >= 0x1000 {
+            return;
+        }
+        unsafe { post_char(hwnd, 8) };
+        std::thread::sleep(std::time::Duration::from_millis(120));
+    }
+}
+
+unsafe fn solve_run(hwnd: *mut c_void, base: usize) {
+    SOLVE_ACTIVE.store(1, Ordering::SeqCst);
+    const CS: &[u8] = b"!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+    let rounds = CS.len();
+    let mut found = [0u8; 8];
+    let mut seen = [false; 8];
+    log(&format!("[SOLVE] start rounds={rounds} charset_len={}", CS.len()));
+    for r in 0..rounds {
+        unsafe { clear_field(hwnd, base) };
+        // new round token + reset ring
+        CHARCHK_ROUND.store((r + 1) as u64, Ordering::SeqCst);
+        for slot in CHARCHK_RING.iter() {
+            slot.store(0, Ordering::SeqCst);
+        }
+        // type candidate one confirmed char at a time
+        let mut cand = String::new();
+        for i in 0..8usize {
+            let c = CS[(r + i) % rounds];
+            cand.push(c as char);
+            unsafe { type_one(hwnd, base, c) };
+        }
+        let plen = unsafe { read_u32_g(base, 0xadca0) };
+        // submit (retry Enter until the oracle sees the char loop run)
+        let mut hits = 0usize;
+        for attempt in 0..3 {
+            unsafe { send_key_seq_sync(hwnd, 13) };
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            hits = 0usize;
+            for e in CHARCHK_RING.iter() {
+                let v = e.load(Ordering::SeqCst);
+                if v != 0 && ((v >> 32) & 0x7FFF_FFFF) == (r as u64 + 1) {
+                    hits += 1;
+                }
+            }
+            if hits >= 8 {
+                break;
+            }
+            let _ = attempt;
+        }
+        // read oracle ring
+        let mut line = format!("[SOLVE] r={r} cand={cand:?} plen={plen} att={hits}");
+        for (slot, e) in CHARCHK_RING.iter().enumerate() {
+            let v = e.load(Ordering::SeqCst);
+            if v != 0 {
+                let round = (v >> 32) as u64;
+                let al = ((v >> 24) & 0xFF) as u8;
+                let ch = ((v >> 8) & 0xFF) as u8;
+                let idx = (v & 0xFF) as usize;
+                if round == (r as u64 + 1) && idx < 8 {
+                    line += &format!(" [{idx}={ch:#02x} al={al}]");
+                    if al != 0 {
+                        found[idx] = ch;
+                        seen[idx] = true;
+                    }
+                } else {
+                    line += &format!(" (stale s{slot})");
+                }
+            }
+        }
+        let res = unsafe { read_cstr_g(base, 0xad8a0, 120) };
+        let fe9 = unsafe { read_u8_g(base, 0xad9e9) };
+        let wrong = unsafe { read_u32_g(base, 0xadb80) };
+        line += &format!(" res={res:?} fE9={fe9:#x} wrong={wrong:#x}");
+        log(&line);
+        if !res.is_empty() && res != "Wrong password" {
+            log(&format!("[SOLVE] *** SUCCESS STATE r={r} res={res:?} fE9={fe9:#x} ***"));
+        }
+    }
+    let pw: String = found.iter().map(|&c| if c != 0 { c as char } else { '?' }).collect();
+    log(&format!("[SOLVE] FINAL found={pw:?} seen={seen:?}"));
+    // verification round with the assembled password
+    unsafe { clear_field(hwnd, base) };
+    CHARCHK_ROUND.store(0xDEAD_0000, Ordering::SeqCst);
+    for slot in CHARCHK_RING.iter() {
+        slot.store(0, Ordering::SeqCst);
+    }
+    for &c in found.iter() {
+        if c != 0 {
+            unsafe { type_one(hwnd, base, c) };
+        }
+    }
+    unsafe { send_key_seq_sync(hwnd, 13) };
+    std::thread::sleep(std::time::Duration::from_millis(1800));
+    let res = unsafe { read_cstr_g(base, 0xad8a0, 120) };
+    let copy = unsafe { read_cstr_g(base, 0xadb90, 120) };
+    let fe9 = unsafe { read_u8_g(base, 0xad9e9) };
+    let wrong = unsafe { read_u32_g(base, 0xadb80) };
+    log(&format!("[SOLVE] VERIFY pw={pw:?} res={res:?} copy={copy:?} fE9={fe9:#x} wrong={wrong:#x}"));
 }
 
 unsafe fn read_u32_g(base: usize, off: usize) -> u32 {
@@ -5157,21 +5371,24 @@ extern "system" fn veh(ep: *mut ExceptionPointers) -> i32 {
                             a += 8;
                         }
                         if found {
-                            log("VEH: check-window verify confirmed -> FAST LIVE DUMP");
-                            if is_writable(base + 0xae590, 8) {
-                                *((base + 0xae590) as *mut u64) = 0;
+                            log("VEH: check-window verify confirmed");
+                            if std::env::var("VC_LIVEDUMP").is_ok() {
+                                log("VEH: FAST LIVE DUMP enabled");
+                                if is_writable(base + 0xae590, 8) {
+                                    *((base + 0xae590) as *mut u64) = 0;
+                                }
+                                if is_writable(base + 0xada40, 4) {
+                                    *((base + 0xada40) as *mut u32) = 0;
+                                }
+                                dump_arena_suspended(&self_dir(), "live", base);
+                                if is_writable(base + 0xae590, 8) {
+                                    *((base + 0xae590) as *mut u64) = 0;
+                                }
+                                if is_writable(base + 0xada40, 4) {
+                                    *((base + 0xada40) as *mut u32) = 0;
+                                }
+                                log("VEH: live dump done, threads resumed");
                             }
-                            if is_writable(base + 0xada40, 4) {
-                                *((base + 0xada40) as *mut u32) = 0;
-                            }
-                            dump_arena_suspended(&self_dir(), "live", base);
-                            if is_writable(base + 0xae590, 8) {
-                                *((base + 0xae590) as *mut u64) = 0;
-                            }
-                            if is_writable(base + 0xada40, 4) {
-                                *((base + 0xada40) as *mut u32) = 0;
-                            }
-                            log("VEH: live dump done, threads resumed");
                         }
                     }
                     EXC_ACTIVE.store(false, Ordering::SeqCst);
@@ -5873,14 +6090,11 @@ unsafe fn init_once() {
         log(&format!("NtQueryInformationThread resolved: {}", O_NTQIT != 0));
         crate::dmaspoof::install_memcmp_inline();
 
-        // Install inline hook at verify return (0x870C2 = RVA after call 0x77D80 at 0x870BD)
+        // ALL exe code patches DISABLED (VM tamper check kills process on any patch)
         let exe_base = EXE_BASE.load(Ordering::Relaxed);
-        if exe_base != 0 {
-            let verify_ret = exe_base + 0x870C2;
-            // Write JMP to hook (overwrites first 16 bytes)
-            crate::dmaspoof::write_jmp_patch_public(verify_ret, hk_verify_ret as u64);
-            log(&format!("Verify return inline hook armed at {verify_ret:#x}"));
-        }
+        let _ = hk_verify_ret as u64;
+        let _ = hk_charchk as u64;
+        let _ = exe_base;
     }
 
     IN_HOOK.with(|c| c.set(0));

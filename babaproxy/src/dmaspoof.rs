@@ -989,7 +989,12 @@ unsafe extern "system" fn hk_mbw(hwnd: *mut c_void, text: *const u16, cap: *cons
 unsafe extern "system" fn hk_mba(hwnd: *mut c_void, text: *const u8, cap: *const u8, ty: u32) -> i32 {
     let t = u8_to_string(text, 512);
     let c = u8_to_string(cap, 128);
-    log_msg(&format!("MessageBoxA cap='{c}' text='{t}' ty={ty:#x}"));
+    let one = t.replace('\r', " ").replace('\n', " | ");
+    log_msg(&format!("MessageBoxA cap='{c}' text='{one}' ty={ty:#x}"));
+    if t.starts_with("Code ") || t.contains("is currently open") {
+        log_msg("MessageBoxA suppressed (anti-tamper box) -> returning IDOK");
+        return 1;
+    }
     let f: FnMsgBoxA = std::mem::transmute(T_MBA.load(Ordering::SeqCst));
     f(hwnd, text, cap, ty)
 }
