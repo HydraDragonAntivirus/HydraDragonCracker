@@ -10,8 +10,8 @@ mod dmaspoof;
 
 static VM_HIT_CNT: AtomicUsize = AtomicUsize::new(0);
 
-const LOG_PATH: &str = r"C:\Users\semae\AppData\Local\Temp\oc\hijack\run41\trace.log";
-const SNAP_PATH: &str = r"C:\Users\semae\AppData\Local\Temp\oc\hijack\run41\snap.bin";
+const LOG_PATH: &str = r"C:\Users\semae\AppData\Local\Temp\oc\hijack\run42_vmp\trace.log";
+const SNAP_PATH: &str = r"C:\Users\semae\AppData\Local\Temp\oc\hijack\run42_vmp\snap.bin";
 
 static INIT_DONE: AtomicBool = AtomicBool::new(false);
 static INIT_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -25,6 +25,7 @@ static SNAP_DONE: AtomicBool = AtomicBool::new(false);
 static ENTER_TID: AtomicUsize = AtomicUsize::new(0);
 static SNAP_TID: AtomicUsize = AtomicUsize::new(0);
 static SNAP_OBJ: AtomicUsize = AtomicUsize::new(0);
+static VMP_EXC_CNT: AtomicUsize = AtomicUsize::new(0);
 
 static SUBMIT_TRACE: AtomicBool = AtomicBool::new(false);
 // bit0: TLS slot0 cleanup, bit1: BG thread suspend (default: 3)
@@ -37,7 +38,10 @@ static GTC_CNT: AtomicUsize = AtomicUsize::new(0);
 static SLEEP_CNT: AtomicUsize = AtomicUsize::new(0);
 static BG_HANDLE: AtomicUsize = AtomicUsize::new(0);
 
+static STUB_DUMP_DONE: AtomicBool = AtomicBool::new(false);
+
 static EXE_BASE: AtomicUsize = AtomicUsize::new(0);
+static EXC_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static EXE_SIZE: AtomicUsize = AtomicUsize::new(0);
 static SELF_BASE: AtomicUsize = AtomicUsize::new(0);
 static SELF_SIZE: AtomicUsize = AtomicUsize::new(0);
@@ -168,10 +172,26 @@ static mut O_BCRYPT_DECRYPT: usize = 0;
 static mut O_BCRYPT_DESTROY_KEY: usize = 0;
 static mut O_BCRYPT_GEN_RANDOM: usize = 0;
 
+static mut O_SHELL_EXECUTE_W: usize = 0;
+static mut O_SHELL_EXEC_EX_A: usize = 0;
+static mut O_SHELL_EXEC_EX_W: usize = 0;
+static mut O_GET_TOKEN_INFO: usize = 0;
+static mut O_PRIVILEGE_CHECK: usize = 0;
+static mut O_ADJUST_TOKEN_PRIV: usize = 0;
+static mut O_EXIT_WINDOWS_EX: usize = 0;
+static mut O_CREATE_WINDOW_EX_W: usize = 0;
+static mut O_SHOW_WINDOW: usize = 0;
+static mut O_CREATE_PROCESS_A: usize = 0;
+static CREATEWIN_CNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SHOWWIN_CNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static CREATEPROC_CNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static mut O_VQ: usize = 0;
+static VQ_SNAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static DEBUG_PROBE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static mut O_CT: usize = 0;
 static mut O_BTE: usize = 0;
 static mut O_NTCT: usize = 0;
+static mut O_VERIFY_RET: usize = 0;
 
 /// ntdll!NtCreateThreadEx hook: grow exe-spawned worker stacks
 /// (deep devirt recursion overflows 1MB stacks and kills the process).
@@ -237,7 +257,40 @@ extern "system" fn hk_ntct(
     }
 }
 
-/// CreateThread hook: grow small worker stacks so deep devirt recursion
+/// Verify return hook: capture result immediately after verify returns
+/// VA = 0x1400870C2 (RVA 0x870C2, right after call 0x77D80 at 0x870BD)
+/// Original: XOR EDX,EDX; LEA RCX,[RBP+0x400]; MOV R8D,0x100; CALL ...
+unsafe extern "system" fn hk_verify_ret() {
+    unsafe {
+        if let Some(_g) = HookGuard::enter() {
+            let exe_base = EXE_BASE.load(Ordering::Relaxed);
+            if exe_base != 0 {
+                let res_msg = exe_base + 0xAD8A0;
+                let copy90 = exe_base + 0xADB90;
+                let res_str = safe_cstr(res_msg as *const u8, 0x100);
+                let copy_str = safe_cstr(copy90 as *const u8, 0x100);
+                log(&format!(
+                    "VERIFY_RET resMsg={res_str:?} copy90={copy_str:?} rax=?"
+                ));
+                dump_vmpdata("VERIFY_RET");
+            }
+        }
+        // Manually execute original instructions: XOR EDX,EDX; LEA RCX,[RBP+0x400]; MOV R8D,0x100
+        // Then jump to continuation at 0x870D1 (verify_ret + 15)
+        let exe_base = EXE_BASE.load(Ordering::Relaxed);
+        if exe_base != 0 {
+            let cont = exe_base + 0x870D1;
+            std::arch::asm!(
+                "xor edx, edx",
+                "lea rcx, [rbp + 0x400]",
+                "mov r8d, 0x100",
+                "jmp rax",
+                in("rax") cont,
+                options(noreturn)
+            );
+        }
+    }
+}
 /// (vcruntime140 inner loop) does not overflow 1MB and kill the process.
 extern "system" fn hk_ct(
     attr: *mut c_void,
@@ -414,6 +467,296 @@ unsafe fn raw_virtual_query(addr: *const c_void, mbi: *mut Mbi, len: usize) -> u
     }
 }
 
+fn uc_read_q(addr: usize, out: &mut [u8; 8]) -> bool {
+    unsafe {
+        if is_readable(addr, 8) {
+            out.copy_from_slice(std::slice::from_raw_parts(addr as *const u8, 8));
+            true
+        } else {
+            false
+        }
+    }
+}
+
+unsafe fn dump_full_to(dir: &str, tag: &str) {
+    let dump_path = format!("{dir}/fulldump_{tag}.bin");
+    let idx_path = format!("{dir}/fulldump_{tag}.txt");
+    let qv: unsafe extern "system" fn(usize, *mut u8, usize) -> usize =
+        std::mem::transmute(GetProcAddress(
+            GetModuleHandleA(b"kernel32.dll\\0".as_ptr()),
+            b"VirtualQuery\\0".as_ptr(),
+        ));
+    use std::io::Write as IoWrite;
+    let mut out = match std::fs::File::create(&dump_path) {
+        Ok(f) => std::io::BufWriter::new(f),
+        Err(_) => return,
+    };
+    let mut idx = match std::fs::File::create(&idx_path) {
+        Ok(f) => std::io::BufWriter::new(f),
+        Err(_) => return,
+    };
+    let mut addr = 0x10000usize;
+    let mut buf = [0u8; 48];
+    let mut total_bytes = 0u64;
+    let mut page = vec![0u8; 0x1000];
+    let mut cur_base = 0usize;
+    let mut cur_foff = 0u64;
+    let mut cur_len = 0u64;
+    let mut have_run = false;
+    while qv(addr, buf.as_mut_ptr(), 48) == 48 {
+        let mbase = usize::from_le_bytes(buf[0..8].try_into().unwrap());
+        let msize = usize::from_le_bytes(buf[24..32].try_into().unwrap());
+        let state = u32::from_le_bytes(buf[32..36].try_into().unwrap());
+        if state == 0x1000 {
+            let mut pa = mbase;
+            let end = mbase + msize;
+            while pa < end {
+                let read_ok = is_readable(pa, 0x1000);
+                if read_ok {
+                    if !(have_run && cur_base + cur_len as usize == pa) {
+                        if have_run {
+                            let _ = writeln!(idx, "{cur_base:#x} {cur_len:#x} {cur_foff:#x}");
+                        }
+                        cur_base = pa;
+                        cur_foff = total_bytes;
+                        cur_len = 0;
+                        have_run = true;
+                    }
+                    cur_len += 0x1000;
+                    let src = std::slice::from_raw_parts(pa as *const u8, 0x1000);
+                    page.copy_from_slice(src);
+                    let _ = out.write_all(&page);
+                    total_bytes += 0x1000;
+                    if total_bytes & 0xffffff == 0 {
+                        let _ = out.flush();
+                        log("D4 progress flush");
+                    }
+                } else {
+                    if have_run {
+                        let _ = writeln!(idx, "{cur_base:#x} {cur_len:#x} {cur_foff:#x}");
+                        have_run = false;
+                    }
+                    let _ = writeln!(idx, "{pa:#x} 0x1000 -hole");
+                }
+                pa += 0x1000;
+            }
+        }
+        addr = mbase + msize;
+        if addr < mbase {
+            break;
+        }
+    }
+    if have_run {
+        let _ = writeln!(idx, "{cur_base:#x} {cur_len:#x} {cur_foff:#x}");
+    }
+    let _ = out.flush();
+    let _ = idx.flush();
+    log(&format!("fulldump[{tag}]: written {total_bytes:#x} bytes"));
+}
+
+unsafe fn dump_filtered_to(dir: &str, tag: &str, base: usize) {
+    let dump_path = format!("{dir}/fulldump_{tag}.bin");
+    let idx_path = format!("{dir}/fulldump_{tag}.txt");
+    let qv: unsafe extern "system" fn(usize, *mut u8, usize) -> usize =
+        std::mem::transmute(GetProcAddress(
+            GetModuleHandleA(b"kernel32.dll\\0".as_ptr()),
+            b"VirtualQuery\\0".as_ptr(),
+        ));
+    use std::io::Write as IoWrite;
+    let mut out = match std::fs::File::create(&dump_path) {
+        Ok(f) => std::io::BufWriter::new(f),
+        Err(_) => return,
+    };
+    let mut idx = match std::fs::File::create(&idx_path) {
+        Ok(f) => std::io::BufWriter::new(f),
+        Err(_) => return,
+    };
+    let want = |va: usize| -> bool {
+        // VM arena (very high), input heap, stacks/low heap, exe .data window
+        (va >= 0x7000_0000_0000 && va < 0x8000_0000_0000)
+            || (0x1000_0000..=0x1400_0000).contains(&va)
+            || (0x10_0000..=0x40_0000).contains(&va)
+            || ((va >= base + 0xac0000) && (va < base + 0xb00000))
+            || (0x1400_0000..=0x1500_0000).contains(&va)
+    };
+    let mut addr = 0x10000usize;
+    let mut buf = [0u8; 48];
+    let mut total_bytes = 0u64;
+    let mut page = vec![0u8; 0x1000];
+    let mut cur_base = 0usize;
+    let mut cur_foff = 0u64;
+    let mut cur_len = 0u64;
+    let mut have_run = false;
+    let mut dbg_n = 0u32;
+    while qv(addr, buf.as_mut_ptr(), 48) == 48 {
+        let mbase = usize::from_le_bytes(buf[0..8].try_into().unwrap());
+        let msize = usize::from_le_bytes(buf[24..32].try_into().unwrap());
+        let state = u32::from_le_bytes(buf[32..36].try_into().unwrap());
+        dbg_n += 1;
+        if dbg_n < 40 || want(mbase) {
+            log(&format!("D3 walk region base={mbase:#x} size={msize:#x} state={state:#x}"));
+        }
+        if state == 0x1000 && want(mbase) {
+            let mut pa = mbase;
+            let end = mbase + msize;
+            while pa < end {
+                let read_ok = is_readable(pa, 0x1000);
+                if read_ok {
+                    if !(have_run && cur_base + cur_len as usize == pa) {
+                        if have_run {
+                            let _ = writeln!(idx, "{cur_base:#x} {cur_len:#x} {cur_foff:#x}");
+                        }
+                        cur_base = pa;
+                        cur_foff = total_bytes;
+                        cur_len = 0;
+                        have_run = true;
+                    }
+                    cur_len += 0x1000;
+                    let src = std::slice::from_raw_parts(pa as *const u8, 0x1000);
+                    page.copy_from_slice(src);
+                    let _ = out.write_all(&page);
+                    total_bytes += 0x1000;
+                } else {
+                    if have_run {
+                        let _ = writeln!(idx, "{cur_base:#x} {cur_len:#x} {cur_foff:#x}");
+                        have_run = false;
+                    }
+                    let _ = writeln!(idx, "{pa:#x} 0x1000 -hole");
+                }
+                pa += 0x1000;
+            }
+        }
+        addr = mbase + msize;
+        if addr < mbase {
+            break;
+        }
+    }
+    if have_run {
+        let _ = writeln!(idx, "{cur_base:#x} {cur_len:#x} {cur_foff:#x}");
+    }
+    let _ = out.flush();
+    let _ = idx.flush();
+    log(&format!("fulldump[{tag}]: fast dump {total_bytes:#x} bytes"));
+}
+
+unsafe fn dump_arena_suspended(dir: &str, tag: &str, base: usize) {
+    use std::io::Write as IoWrite;
+    let dump_path = format!("{dir}/fulldump_{tag}.bin");
+    let idx_path = format!("{dir}/fulldump_{tag}.txt");
+    let qv: unsafe extern "system" fn(usize, *mut u8, usize) -> usize = if VQ_SNAP.load(Ordering::SeqCst) != 0 {
+        std::mem::transmute(VQ_SNAP.load(Ordering::SeqCst))
+    } else {
+        std::mem::transmute(GetProcAddress(
+            GetModuleHandleA(b"kernel32.dll ".as_ptr()),
+            b"VirtualQuery ".as_ptr(),
+        ))
+    };
+    let out_file = match std::fs::File::create(&dump_path) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    let mut out = std::io::BufWriter::with_capacity(1 << 18, out_file);
+    let mut page = vec![0u8; 0x1000];
+    let want = |va: usize| -> bool {
+        (0x10_0000..=0x40_0000).contains(&va)
+            || (0x250_0000..=0x280_0000).contains(&va)
+            || (0x13e0_0000..=0x1400_0000).contains(&va)
+            || (0x700_0000..=0x800_0000).contains(&va)
+            || (0x1400_0000..=0x1500_0000).contains(&va)
+            || ((va >= base + 0xac0000) && (va < base + 0xb00000))
+    };
+    log("FS1 setup done");
+    let mut addr = 0x10000usize;
+    let mut buf = [0u8; 48];
+    let mut total_bytes = 0u64;
+    let mut regions: [(u64, u64, u64); 512] = [(0, 0, 0); 512];
+    let mut nreg = 0usize;
+    let mut cur_base = 0usize;
+    let mut cur_foff = 0u64;
+    let mut cur_len = 0u64;
+    let mut have_run = false;
+    let mut qvn = 0u32;
+    while qv(addr, buf.as_mut_ptr(), 48) == 48 {
+        let mbase = usize::from_le_bytes(buf[0..8].try_into().unwrap());
+        let msize = usize::from_le_bytes(buf[24..32].try_into().unwrap());
+        let state = u32::from_le_bytes(buf[32..36].try_into().unwrap());
+        qvn += 1;
+        if qvn <= 3 || (state == 0x1000 && want(mbase)) {
+            log(&format!("FS2 qv{:3} base={mbase:#x} size={msize:#x} st={state:#x}", qvn));
+        }
+        if state == 0x1000 && want(mbase) {
+            let mut pa = mbase;
+            let end = mbase + msize;
+            while pa < end {
+                if is_readable(pa, 0x1000) {
+                    if !(have_run && cur_base + cur_len as usize == pa) {
+                        if have_run && nreg < 512 {
+                            regions[nreg] = (cur_base as u64, cur_len, cur_foff);
+                            nreg += 1;
+                        }
+                        cur_base = pa;
+                        cur_foff = total_bytes;
+                        cur_len = 0;
+                        have_run = true;
+                    }
+                    cur_len += 0x1000;
+                    let src = std::slice::from_raw_parts(pa as *const u8, 0x1000);
+                    page.copy_from_slice(src);
+                    let _ = out.write_all(&page);
+                    total_bytes += 0x1000;
+                } else {
+                    if have_run && nreg < 512 {
+                        regions[nreg] = (cur_base as u64, cur_len, cur_foff);
+                        nreg += 1;
+                        have_run = false;
+                    }
+                    if nreg < 512 {
+                        regions[nreg] = (pa as u64, 0x1000, u64::MAX);
+                        nreg += 1;
+                    }
+                }
+                pa += 0x1000;
+            }
+        }
+        addr = mbase + msize;
+        if addr < mbase {
+            break;
+        }
+    }
+    let _ = out.flush();
+    if have_run && nreg < 512 {
+        regions[nreg] = (cur_base as u64, cur_len, cur_foff);
+        nreg += 1;
+    }
+    let mut idx = match std::fs::File::create(&idx_path) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    let mut r = 0usize;
+    while r < nreg {
+        let (b, l, f) = regions[r];
+        if f == u64::MAX {
+            let _ = writeln!(idx, "{b:#x} {l:#x} -hole");
+        } else {
+            let _ = writeln!(idx, "{b:#x} {l:#x} {f:#x}");
+        }
+        r += 1;
+    }
+    log(&format!("fulldump[{tag}]: FAST dump {total_bytes:#x} bytes, {nreg} regions"));
+}
+
+fn self_dir() -> String {
+    unsafe {
+        let mut name = [0u16; 512];
+        let n = GetModuleFileNameW(std::ptr::null_mut(), name.as_mut_ptr(), 512) as usize;
+        let s = String::from_utf16_lossy(&name[..n.min(512)]);
+        match s.rfind(char::from(92)) {
+            Some(p) => s[..p].to_string(),
+            None => ".".to_string(),
+        }
+    }
+}
+
 unsafe fn is_readable(addr: usize, len: usize) -> bool {
     if addr < 0x10000 || addr >= 0x7fff_ffff_ffff {
         return false;
@@ -427,6 +770,12 @@ unsafe fn is_readable(addr: usize, len: usize) -> bool {
     }
     let prot = mbi.protect & 0xff;
     if mbi.state != 0x1000 || prot == 0 || prot == 0x01 || (mbi.protect & 0x100) != 0 {
+        if DEBUG_PROBE.load(Ordering::Relaxed) != 0 && addr >= DEBUG_PROBE.load(Ordering::Relaxed) && addr < DEBUG_PROBE.load(Ordering::Relaxed) + 0x1000 {
+            log(&format!(
+                "ISREJ addr={addr:#x} base={:#x} size={:#x} state={:#x} prot={:#x} ty={:#x}",
+                mbi.base, mbi.region_size, mbi.state, mbi.protect, mbi.ty
+            ));
+        }
         return false;
     }
     let end = match addr.checked_add(len) {
@@ -584,6 +933,19 @@ unsafe fn safe_hex(p: *const u8, n: usize, cap: usize) -> String {
         s.push_str("...");
     }
     s
+}
+
+/// Dump the VMP runtime data page (.vmpdata, RVA 0x79fb000, 0x400 bytes)
+/// to observe verify-time mutations that are absent from startup dumps.
+unsafe fn dump_vmpdata(tag: &str) {
+    let base = EXE_BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        log(&format!("VMPDATA {tag} base=0"));
+        return;
+    }
+    let p = (base + 0x79fb000) as *const u8;
+    let hex = safe_hex(p, 0x400, 0x400);
+    log(&format!("VMPDATA {tag} base={base:#x} hex={hex}"));
 }
 
 unsafe fn safe_ascii(p: *const u8, n: usize, cap: usize) -> String {
@@ -752,6 +1114,395 @@ unsafe fn hook_iat(module: usize, dll: &str, func: &str, handler: usize) -> usiz
         desc += 20;
     }
     0
+}
+
+// =========================================================================
+// ShellExecuteW hook (self-elevation / external launcher diagnostics)
+// =========================================================================
+
+extern "system" fn hk_shell_execute_w(
+    hwnd: *mut c_void,
+    lp_operation: *const u16,
+    lp_file: *const u16,
+    lp_parameters: *const u16,
+    lp_directory: *const u16,
+    n_show_cmd: i32,
+) -> *mut c_void {
+    unsafe {
+        let op = if lp_operation.is_null() {
+            String::from("<null>")
+        } else {
+            safe_wstr(lp_operation, 64)
+        };
+        let file = if lp_file.is_null() {
+            String::from("<null>")
+        } else {
+            safe_wstr(lp_file, 512)
+        };
+        let params = if lp_parameters.is_null() {
+            String::from("<null>")
+        } else {
+            safe_wstr(lp_parameters, 512)
+        };
+        let dir = if lp_directory.is_null() {
+            String::from("<null>")
+        } else {
+            safe_wstr(lp_directory, 512)
+        };
+        let mode = std::env::var("VC_SHELL_MODE")
+            .unwrap_or_else(|_| String::from("log"))
+            .to_ascii_lowercase();
+        log(&format!(
+            "ShellExecuteW op={op:?} file={file:?} params={params:?} dir={dir:?} show={n_show_cmd} mode={mode} caller={}",
+            caller_rvas(1, 8)
+        ));
+        if mode == "fake" {
+            log("ShellExecuteW -> fake 42 (suppressed)");
+            return 42usize as *mut c_void;
+        }
+        if mode == "fake0" {
+            log("ShellExecuteW -> fake 0 (suppressed)");
+            return std::ptr::null_mut();
+        }
+        let f: extern "system" fn(
+            *mut c_void,
+            *const u16,
+            *const u16,
+            *const u16,
+            *const u16,
+            i32,
+        ) -> *mut c_void = std::mem::transmute(O_SHELL_EXECUTE_W);
+        if mode == "open" && op.eq_ignore_ascii_case("runas") {
+            let open: Vec<u16> = "open\0".encode_utf16().collect();
+            log("ShellExecuteW -> rewriting runas to open");
+            return f(
+                hwnd,
+                open.as_ptr(),
+                lp_file,
+                lp_parameters,
+                lp_directory,
+                n_show_cmd,
+            );
+        }
+        f(
+            hwnd,
+            lp_operation,
+            lp_file,
+            lp_parameters,
+            lp_directory,
+            n_show_cmd,
+        )
+    }
+}
+
+// =========================================================================
+// Elevation / shell-exec / token hooks (UAC bypass diagnostics)
+// =========================================================================
+
+unsafe fn seh_ptr_str(ptr: usize, wide: bool) -> String {
+    if ptr == 0 {
+        return String::from("<null>");
+    }
+    if wide {
+        safe_wstr(ptr as *const u16, 512)
+    } else {
+        safe_cstr(ptr as *const u8, 512)
+    }
+}
+
+unsafe fn log_shell_exec_ex(p: *mut c_void, wide: bool, tag: &str, mode: &str) -> (String, u32) {
+    let p0 = p as *mut u8;
+    let cb = *(p0 as *const u32);
+    let fmask = *(p0.add(4) as *const u32);
+    let hwndv = *(p0.add(8) as *const usize);
+    let verb = seh_ptr_str(*(p0.add(0x10) as *const usize), wide);
+    let file = seh_ptr_str(*(p0.add(0x18) as *const usize), wide);
+    let params = seh_ptr_str(*(p0.add(0x20) as *const usize), wide);
+    let dir = seh_ptr_str(*(p0.add(0x28) as *const usize), wide);
+    let nshow = *(p0.add(0x30) as *const i32);
+    let hinst = *(p0.add(0x38) as *const usize);
+    let hproc = *(p0.add(0x68) as *const usize);
+    log(&format!(
+        "{tag} cbSize={cb:#x} fMask={fmask:#x} hwnd={hwndv:#x} verb={verb:?} file={file:?} params={params:?} dir={dir:?} nShow={nshow} hInstApp={hinst:#x} hProcess={hproc:#x} mode={mode} caller={}",
+        caller_rvas(1, 8)
+    ));
+    (verb, fmask)
+}
+
+static OPEN_ANSI: [u8; 5] = [b'o', b'p', b'e', b'n', 0];
+static OPEN_WIDE: [u16; 5] = [111, 112, 101, 110, 0];
+
+extern "system" fn hk_shell_exec_ex_a(p: *mut c_void) -> i32 {
+    unsafe {
+        let mode = std::env::var("VC_SHELLEX_MODE")
+            .unwrap_or_else(|_| String::from("log"))
+            .to_ascii_lowercase();
+        let mut verb = String::new();
+        let mut fmask = 0u32;
+        if !p.is_null() && is_readable(p as usize, 0x70) {
+            let (v, f) = log_shell_exec_ex(p, false, "ShellExecuteExA", &mode);
+            verb = v;
+            fmask = f;
+        } else {
+            log(&format!("ShellExecuteExA ptr={:p} unreadable mode={mode}", p));
+        }
+        if mode == "fake" {
+            if !p.is_null() && is_readable(p as usize, 0x70) {
+                let p0 = p as *mut u8;
+                *(p0.add(0x38) as *mut usize) = 42;
+                *(p0.add(0x68) as *mut usize) = 0;
+                log(&format!("ShellExecuteExA -> fake TRUE hInstApp=42 hProcess=0 fmask={fmask:#x}"));
+            }
+            return 1;
+        }
+        if mode == "fake0" {
+            log("ShellExecuteExA -> fake FALSE");
+            return 0;
+        }
+        if mode == "open" && verb.eq_ignore_ascii_case("runas") {
+            (p as *mut u8).add(0x10).cast::<usize>().write(OPEN_ANSI.as_ptr() as usize);
+            log("ShellExecuteExA -> rewriting verb runas to open");
+        }
+        let f: extern "system" fn(*mut c_void) -> i32 = std::mem::transmute(O_SHELL_EXEC_EX_A);
+        f(p)
+    }
+}
+
+extern "system" fn hk_shell_exec_ex_w(p: *mut c_void) -> i32 {
+    unsafe {
+        let mode = std::env::var("VC_SHELLEX_MODE")
+            .unwrap_or_else(|_| String::from("log"))
+            .to_ascii_lowercase();
+        let mut verb = String::new();
+        let mut fmask = 0u32;
+        if !p.is_null() && is_readable(p as usize, 0x70) {
+            let (v, f) = log_shell_exec_ex(p, true, "ShellExecuteExW", &mode);
+            verb = v;
+            fmask = f;
+        } else {
+            log(&format!("ShellExecuteExW ptr={:p} unreadable mode={mode}", p));
+        }
+        if mode == "fake" {
+            if !p.is_null() && is_readable(p as usize, 0x70) {
+                let p0 = p as *mut u8;
+                *(p0.add(0x38) as *mut usize) = 42;
+                *(p0.add(0x68) as *mut usize) = 0;
+                log(&format!("ShellExecuteExW -> fake TRUE hInstApp=42 hProcess=0 fmask={fmask:#x}"));
+            }
+            return 1;
+        }
+        if mode == "fake0" {
+            log("ShellExecuteExW -> fake FALSE");
+            return 0;
+        }
+        if mode == "open" && verb.eq_ignore_ascii_case("runas") {
+            (p as *mut u8).add(0x10).cast::<usize>().write(OPEN_WIDE.as_ptr() as usize);
+            log("ShellExecuteExW -> rewriting verb runas to open");
+        }
+        let f: extern "system" fn(*mut c_void) -> i32 = std::mem::transmute(O_SHELL_EXEC_EX_W);
+        f(p)
+    }
+}
+
+extern "system" fn hk_get_token_information(
+    token: *mut c_void,
+    class: u32,
+    info: *mut c_void,
+    len: u32,
+    retlen: *mut u32,
+) -> i32 {
+    unsafe {
+        let mode = std::env::var("VC_ELEV_MODE")
+            .unwrap_or_else(|_| String::from("log"))
+            .to_ascii_lowercase();
+        if mode == "fakeadmin" && class == 20 && !info.is_null() {
+            if !retlen.is_null() {
+                *retlen = 4;
+            }
+            if len >= 4 {
+                *(info as *mut u32) = 1;
+                log(&format!(
+                    "GetTokenInformation class=20 -> fake admin value=1 caller={}",
+                    caller_rvas(1, 6)
+                ));
+                return 1;
+            }
+        }
+        let f: extern "system" fn(*mut c_void, u32, *mut c_void, u32, *mut u32) -> i32 =
+            std::mem::transmute(O_GET_TOKEN_INFO);
+        let r = f(token, class, info, len, retlen);
+        let got = if r != 0 && !info.is_null() && len >= 4 {
+            *(info as *const u32)
+        } else {
+            0
+        };
+        log(&format!(
+            "GetTokenInformation token={token:p} class={class} len={len} ret={r} first={got:#x} mode={mode} caller={}",
+            caller_rvas(1, 6)
+        ));
+        r
+    }
+}
+
+extern "system" fn hk_privilege_check(
+    token: *mut c_void,
+    set: *mut c_void,
+    result: *mut i32,
+) -> i32 {
+    unsafe {
+        let mode = std::env::var("VC_ELEV_MODE")
+            .unwrap_or_else(|_| String::from("log"))
+            .to_ascii_lowercase();
+        if mode == "fakeadmin" {
+            if !result.is_null() {
+                *result = 1;
+            }
+            log(&format!(
+                "PrivilegeCheck -> fake TRUE caller={}",
+                caller_rvas(1, 6)
+            ));
+            return 1;
+        }
+        let f: extern "system" fn(*mut c_void, *mut c_void, *mut i32) -> i32 =
+            std::mem::transmute(O_PRIVILEGE_CHECK);
+        let r = f(token, set, result);
+        let rv = if !result.is_null() { *result } else { -1 };
+        log(&format!(
+            "PrivilegeCheck ret={r} result={rv} mode={mode} caller={}",
+            caller_rvas(1, 6)
+        ));
+        r
+    }
+}
+
+extern "system" fn hk_adjust_token_privileges(
+    token: *mut c_void,
+    disable: i32,
+    new_state: *mut c_void,
+    buf_len: u32,
+    prev_state: *mut c_void,
+    ret_len: *mut u32,
+) -> i32 {
+    unsafe {
+        let mode = std::env::var("VC_ELEV_MODE")
+            .unwrap_or_else(|_| String::from("log"))
+            .to_ascii_lowercase();
+        if mode == "fakeadmin" {
+            if !ret_len.is_null() {
+                *ret_len = 0;
+            }
+            log(&format!(
+                "AdjustTokenPrivileges -> fake TRUE mode={mode} caller={}",
+                caller_rvas(1, 6)
+            ));
+            return 1;
+        }
+        let f: extern "system" fn(*mut c_void, i32, *mut c_void, u32, *mut c_void, *mut u32) -> i32 =
+            std::mem::transmute(O_ADJUST_TOKEN_PRIV);
+        let r = f(token, disable, new_state, buf_len, prev_state, ret_len);
+        log(&format!(
+            "AdjustTokenPrivileges disable={disable} ret={r} mode={mode} caller={}",
+            caller_rvas(1, 6)
+        ));
+        r
+    }
+}
+
+extern "system" fn hk_exit_windows_ex(u_flags: u32, reason: u32) -> i32 {
+    unsafe {
+        let allow = std::env::var("VC_ALLOW_EXIT")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        log(&format!(
+            "ExitWindowsEx flags={u_flags:#x} reason={reason:#x} allow={allow} caller={}",
+            caller_rvas(1, 8)
+        ));
+        if !allow {
+            log("ExitWindowsEx blocked");
+            return 1;
+        }
+        let f: extern "system" fn(u32, u32) -> i32 = std::mem::transmute(O_EXIT_WINDOWS_EX);
+        f(u_flags, reason)
+    }
+}
+
+extern "system" fn hk_create_window_ex_w(
+    ex_style: u32,
+    class_name: *const u16,
+    window_name: *const u16,
+    style: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    parent: *mut c_void,
+    menu: *mut c_void,
+    inst: *mut c_void,
+    param: *mut c_void,
+) -> *mut c_void {
+    unsafe {
+        let n = CREATEWIN_CNT.fetch_add(1, Ordering::Relaxed);
+        log(&format!(
+            "CreateWindowExW ex={ex_style:#x} class={:?} title={:?} style={style:#x} rect=({x},{y},{w},{h}) parent={parent:p} caller={}",
+            if class_name.is_null() { String::from("<null>") } else { safe_wstr(class_name, 128) },
+            if window_name.is_null() { String::from("<null>") } else { safe_wstr(window_name, 256) },
+            caller_rvas(1, 6)
+        ));
+        let f: extern "system" fn(u32, *const u16, *const u16, u32, i32, i32, i32, i32, *mut c_void, *mut c_void, *mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(O_CREATE_WINDOW_EX_W);
+        let r = f(ex_style, class_name, window_name, style, x, y, w, h, parent, menu, inst, param);
+        if n < 40 {
+            log(&format!("CreateWindowExW -> {r:p}"));
+        }
+        r
+    }
+}
+
+extern "system" fn hk_show_window(hwnd: *mut c_void, cmd: i32) -> i32 {
+    unsafe {
+        let n = SHOWWIN_CNT.fetch_add(1, Ordering::Relaxed);
+        if n < 40 {
+            log(&format!(
+                "ShowWindow hwnd={hwnd:p} cmd={cmd} caller={}",
+                caller_rvas(1, 6)
+            ));
+        }
+        let f: extern "system" fn(*mut c_void, i32) -> i32 = std::mem::transmute(O_SHOW_WINDOW);
+        f(hwnd, cmd)
+    }
+}
+
+extern "system" fn hk_create_process_a(
+    app: *const u8,
+    cmd: *mut u8,
+    pa: *mut c_void,
+    ta: *mut c_void,
+    inherit: i32,
+    flags: u32,
+    env: *mut c_void,
+    cwd: *const u8,
+    si: *mut c_void,
+    pi: *mut c_void,
+) -> i32 {
+    unsafe {
+        let n = CREATEPROC_CNT.fetch_add(1, Ordering::Relaxed);
+        if n < 20 {
+            let a = if app.is_null() { String::from("<null>") } else { safe_cstr(app, 512) };
+            let c = if cmd.is_null() { String::from("<null>") } else { safe_cstr(cmd, 1024) };
+            let d = if cwd.is_null() { String::from("<null>") } else { safe_cstr(cwd, 512) };
+            log(&format!(
+                "CreateProcessA app={a:?} cmd={c:?} cwd={d:?} flags={flags:#x} caller={}",
+                caller_rvas(1, 8)
+            ));
+        }
+        let f: extern "system" fn(*const u8, *mut u8, *mut c_void, *mut c_void, i32, u32, *mut c_void, *const u8, *mut c_void, *mut c_void) -> i32 =
+            std::mem::transmute(O_CREATE_PROCESS_A);
+        let r = f(app, cmd, pa, ta, inherit, flags, env, cwd, si, pi);
+        if n < 20 {
+            log(&format!("CreateProcessA -> {r}"));
+        }
+        r
+    }
 }
 
 // =========================================================================
@@ -1529,14 +2280,11 @@ extern "system" fn hk_snapshot(flags: u32, pid: u32) -> isize {
         let r = f(flags, pid);
         // Arm the single-step tracer when the crackme snapshots modules of
         // another process (last visible event before the Code 65 check fires).
-        if flags == 0x18 && !STEP_DUMPING && !STEP_ON.swap(true, Ordering::SeqCst) {
-            log("STEP tracer ARMED (module snapshot of foreign pid)");
-            std::arch::asm!(
-                "pushfq",
-                "or qword ptr [rsp], 0x100",
-                "popfq",
-                options(nostack)
-            );
+        // DISABLED: TF set here is detected by VM anti-debug and causes the
+        // 29-char crash at 0x654D0 (invalid opcode). Keep STEP_ON false so
+        // VEH dismisses single-step instead of re-arming TF (lib.rs:4560-4584).
+        if flags == 0x18 && !STEP_DUMPING && !STEP_ON.load(Ordering::Relaxed) {
+            log("STEP tracer condition hit but TF arm DISABLED (avoid VM anti-debug crash)");
         }
         r
     }
@@ -1908,6 +2656,1198 @@ extern "system" fn hk_ntqsi(
     }
 }
 
+static INPUTBUF_ADDR: AtomicUsize = AtomicUsize::new(0);
+static SCAN_RUNNING: AtomicBool = AtomicBool::new(false);
+static DICT_IDX: AtomicUsize = AtomicUsize::new(0);
+const DICT: &[&str] = &[
+    "cheatglobal", "cheatglobal1", "CrackMe", "crackme", "password", "Password1",
+    "admin", "administrator", "root", "letmein", "welcome", "secret", "dragon",
+    "hydra", "hydradragon", "HydraDragon", "babapro", "BabaPro", "cheat", "global",
+    "godmode", "test1234", "test", "test1", "123456", "12345678", "1234", "0000",
+    "1111", "123123", "qwerty", "abc123", "iloveyou", "monkey", "shadow", "master",
+    "hello", "freedom", "superman", "batman", "matrix", "neo", "unicorn", "devirt",
+    "vmprotect", "keygen", "license", "serial", "passw0rd", "p@ssw0rd", "changeme",
+    "default", "demo", "sample123", "free", "premium", "pro", "vip", "ultimate",
+    "bypass", "crack", "hacked", "pwned", "shadow1", "dragon1", "hydra123",
+    "dragon123", "cheat123", "global123", "admin123", "root123", "toor", "user",
+    "guest", "player", "gamer", "gameover", "frag", "headshot", "aimbot",
+    "wallhack", "esp", "trigger", "rage", "legit", "undetected", "reborn",
+    "phoenix", "titan", "omega", "alpha", "beta", "gamma", "delta", "sigma",
+    "zeus", "hades", "athena", "odin", "thor", "loki", "freya", "valhalla",
+    "spartan", "warrior", "knight", "wizard", "witcher", "cyber", "neon", "ghost",
+    "phantom", "specter", "viper", "venom", "cobra", "tiger", "wolf", "lion",
+    "eagle", "hawk", "falcon", "raven", "crow", "wolfpack", "nightwolf",
+    "darknight", "blackhawk", "warhawk", "death", "killer", "assassin", "sniper",
+];
+
+unsafe fn force_auth_state(base: usize) {
+    if base == 0 {
+        return;
+    }
+    if is_writable(base + 0xAD9E9, 1) {
+        *((base + 0xAD9E9) as *mut u8) = 1;
+    }
+    if is_writable(base + 0xAD9EB, 1) {
+        *((base + 0xAD9EB) as *mut u8) = 1;
+    }
+    if is_writable(base + 0xADB80, 4) {
+        *((base + 0xADB80) as *mut u32) = 1;
+    }
+    let dst = (base + 0xADB90) as *mut u8;
+    if is_writable(dst as usize, 3) {
+        *dst = b'O';
+        *dst.add(1) = b'K';
+        *dst.add(2) = 0;
+    }
+}
+
+unsafe fn snap_read(addr: usize, len: usize) -> Vec<u8> {
+    if addr == 0 {
+        return vec![0u8; len];
+    }
+    let vp_fn: unsafe extern "system" fn(*mut c_void, usize, u32, *mut u32) -> i32 =
+        if O_VP != 0 {
+            std::mem::transmute(O_VP)
+        } else {
+            VirtualProtect
+        };
+    let mut oldp = 0u32;
+    let was_r = is_readable(addr, len.min(0x1000));
+    if !was_r {
+        let _ = vp_fn(addr as *mut c_void, len, 0x04, &mut oldp);
+    }
+    let mut out = vec![0u8; len];
+    if is_readable(addr, len) {
+        out.copy_from_slice(std::slice::from_raw_parts(addr as *const u8, len));
+    } else {
+        let mut off = 0usize;
+        while off < len {
+            let a = addr + off;
+            let n = (len - off).min(0x1000);
+            if is_readable(a, n) {
+                out[off..off + n].copy_from_slice(std::slice::from_raw_parts(a as *const u8, n));
+            }
+            off += 0x1000;
+        }
+    }
+    if !was_r {
+        let mut tmp = 0u32;
+        let _ = vp_fn(addr as *mut c_void, len, oldp, &mut tmp);
+    }
+    out
+}
+
+unsafe fn find_marker_xform(marker: &[u8]) -> Vec<usize> {
+    let mut hits: Vec<usize> = Vec::new();
+    if marker.len() < 4 {
+        return hits;
+    }
+    let mut xdiff: Vec<u8> = Vec::new();
+    let mut adiff: Vec<u8> = Vec::new();
+    for i in 1..marker.len() {
+        xdiff.push(marker[i] ^ marker[i - 1]);
+        adiff.push(marker[i].wrapping_sub(marker[i - 1]));
+    }
+    let mut mbi: Mbi = std::mem::zeroed();
+    let mut addr = 0x10000usize;
+    while addr < 0x1_0000_0000 && hits.len() < 20 && INPUTBUF_ADDR.load(Ordering::Relaxed) == 0 {
+        let r = VirtualQuery(addr as *const c_void, &mut mbi, std::mem::size_of::<Mbi>());
+        if r == 0 {
+            break;
+        }
+        let region_end = mbi.base.saturating_add(mbi.region_size);
+        let prot_ok = (mbi.protect & 0xFF) != 0
+            && (mbi.protect & 0xFF) != 0x01
+            && (mbi.protect & 0x100) == 0;
+        if mbi.state == 0x1000 && prot_ok && mbi.ty == 0x20000 {
+            let mut a = mbi.base;
+            while a < region_end {
+                if is_readable(a, 0x1000) {
+                    let slice = std::slice::from_raw_parts(a as *const u8, 0x1000);
+                    if slice.len() >= marker.len() {
+                        for i in 0..=slice.len() - marker.len() {
+                            let mut okx = true;
+                            let mut oka = true;
+                            for j in 1..marker.len() {
+                                if slice[i + j] ^ slice[i + j - 1] != xdiff[j - 1] {
+                                    okx = false;
+                                }
+                                if slice[i + j].wrapping_sub(slice[i + j - 1]) != adiff[j - 1] {
+                                    oka = false;
+                                }
+                                if !okx && !oka {
+                                    break;
+                                }
+                            }
+                            if okx || oka {
+                                let kb = if okx {
+                                    slice[i] ^ marker[0]
+                                } else {
+                                    slice[i].wrapping_sub(marker[0])
+                                };
+                                hits.push(a + i);
+                                log(&format!(
+                                    "XFORM hit VA={:#x} kind={} keybyte={kb:#x} ctx={:?}",
+                                    a + i,
+                                    if okx { "xor" } else { "add" },
+                                    safe_cstr((a + i) as *const u8, 32)
+                                ));
+                            }
+                        }
+                    }
+                }
+                a = a.saturating_add(0x1000);
+            }
+        }
+        if region_end <= addr {
+            break;
+        }
+        addr = region_end;
+    }
+    hits
+}
+
+unsafe fn find_marker(marker: &[u8]) -> Vec<usize> {
+    let mut hits: Vec<usize> = Vec::new();
+    let mlen = marker.len();
+    if mlen == 0 {
+        return hits;
+    }
+    let mut mbi: Mbi = std::mem::zeroed();
+    let mut addr = 0x10000usize;
+    while addr < 0x1_0000_0000 && hits.len() < 20 {
+        let r = VirtualQuery(addr as *const c_void, &mut mbi, std::mem::size_of::<Mbi>());
+        if r == 0 {
+            break;
+        }
+        let region_end = mbi.base.saturating_add(mbi.region_size);
+        let prot_ok = (mbi.protect & 0xFF) != 0
+            && (mbi.protect & 0xFF) != 0x01
+            && (mbi.protect & 0x100) == 0;
+        if mbi.state == 0x1000 && prot_ok && mbi.ty == 0x20000 {
+            let mut a = mbi.base;
+            while a < region_end && hits.len() < 20 {
+                let chunk = (region_end - a).min(0x10_0000);
+                let slice = std::slice::from_raw_parts(a as *const u8, chunk);
+                if chunk >= mlen {
+                    let mut i = 0usize;
+                    while i + mlen <= chunk {
+                        if slice[i] == marker[0] {
+                            let mut ok = true;
+                            for j in 1..mlen {
+                                if slice[i + j] != marker[j] {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok {
+                                hits.push(a + i);
+                                if hits.len() >= 20 {
+                                    break;
+                                }
+                            }
+                        }
+                        i += 1;
+                    }
+                }
+                a += chunk;
+            }
+        }
+        if region_end <= addr {
+            break;
+        }
+        addr = region_end;
+    }
+    hits
+}
+
+static WATCHDOG_STARTED: AtomicBool = AtomicBool::new(false);
+
+unsafe fn wd_scan(marker: &[u8], tag: &str, verbose: bool) {
+    let hits = find_marker(marker);
+    if hits.is_empty() {
+        if verbose {
+            log(&format!("{tag} hits=0"));
+        }
+        return;
+    }
+    log(&format!("{tag} hits={}", hits.len()));
+    for (i, h) in hits.iter().enumerate().take(12) {
+        let mut mbi: Mbi = std::mem::zeroed();
+        let mut rbase = 0usize;
+        let mut rsize = 0usize;
+        let mut rprot = 0u32;
+        let mut rty = 0u32;
+        if VirtualQuery(*h as *const c_void, &mut mbi, std::mem::size_of::<Mbi>()) != 0 {
+            rbase = mbi.base;
+            rsize = mbi.region_size;
+            rprot = mbi.protect;
+            rty = mbi.ty;
+        }
+        let ctx_addr = h.saturating_sub(0x80);
+        let hex = safe_hex(ctx_addr as *const u8, 0x180, 0x180);
+        log(&format!(
+            "{tag}#{i} VA={h:#x} rbase={rbase:#x} rsize={rsize:#x} rprot={rprot:#x} rty={rty:#x} hex={hex}"
+        ));
+    }
+}
+
+/// Dump VM-stub pointer tables (runtime-resolved by .vmpinit) to disk.
+/// Tables: exe RVA 0x24964ce (login-activate stub 0x78762c1, sub 0x386c93fa)
+/// and exe RVA 0x266115d (check-button stub 0x787633b, sub 0x527e4cc3).
+unsafe fn dump_stub_tables(tag: &str) {
+    if STUB_DUMP_DONE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let base = EXE_BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return;
+    }
+    let dir = r"C:\Users\semae\AppData\Local\Temp\opencode";
+    // module list for offline resolution of absolute stub targets
+    {
+        #[repr(C)]
+        struct ModEnt32 {
+            dw_size: u32,
+            mod_id: u32,
+            owner_pid: u32,
+            glbl_usage: u32,
+            proc_usage: u32,
+            mod_base: *mut u8,
+            mod_size: u32,
+            mod_handle: *mut c_void,
+            mod_name: [u8; 256],
+            exe_path: [u8; 260],
+        }
+        unsafe extern "system" fn mod_first(snap: isize, e: *mut ModEnt32) -> i32 {
+            let f: unsafe extern "system" fn(isize, *mut ModEnt32) -> i32 =
+                std::mem::transmute(GetProcAddress(GetModuleHandleA(b"kernel32.dll\0".as_ptr()), b"Module32First\0".as_ptr()));
+            f(snap, e)
+        }
+        unsafe extern "system" fn mod_next(snap: isize, e: *mut ModEnt32) -> i32 {
+            let f: unsafe extern "system" fn(isize, *mut ModEnt32) -> i32 =
+                std::mem::transmute(GetProcAddress(GetModuleHandleA(b"kernel32.dll\0".as_ptr()), b"Module32Next\0".as_ptr()));
+            f(snap, e)
+        }
+        let snap = CreateToolhelp32Snapshot(0x8 /*MODULE*/, GetCurrentProcessId());
+        if snap >= 0 {
+            let mut m: ModEnt32 = std::mem::zeroed();
+            m.dw_size = std::mem::size_of::<ModEnt32>() as u32;
+            if mod_first(snap, &mut m) == 0 {
+                log(&format!(
+                    "[stubdump] module snap first failed err={}",
+                    GetLastError()
+                ));
+            }
+            if mod_first(snap, &mut m) != 0 {
+                let mut lines = String::new();
+                loop {
+                    let name = std::ffi::CStr::from_ptr(m.mod_name.as_ptr() as *const i8);
+                    lines.push_str(&format!(
+                        "{} {:x} {:x}\n",
+                        name.to_string_lossy(),
+                        m.mod_base as usize,
+                        m.mod_size
+                    ));
+                    if mod_next(snap, &mut m) == 0 {
+                        break;
+                    }
+                }
+                let _ = std::fs::write(format!("{dir}\\modules.txt"), lines);
+                log("[stubdump] module list dumped");
+            }
+            CloseHandle(snap as *mut c_void);
+        }
+    }
+    for (rva, sub, name) in [
+        (0x24964ceu64, 0x386c93fau64, "login_activate"),
+        (0x266115du64, 0x527e4cc3u64, "check_btn"),
+    ] {
+        let tp = base + rva as usize;
+        if !is_readable(tp, 8) {
+            log(&format!("[stubdump] {name} table=+{rva:#x} UNREADABLE"));
+            continue;
+        }
+        let q = (tp as *const u64).read_volatile();
+        let tgt = (q as usize).wrapping_sub(sub as usize);
+        // which module hosts the target?
+        let mut owner = "?".to_string();
+        for m in ["ntdll.dll", "kernelbase.dll", "kernel32.dll", "user32.dll"] {
+            let mh = GetModuleHandleA(format!("{m}\0").as_ptr() as *const u8);
+            if !mh.is_null() {
+                let mb = mh as usize;
+                let e_lfanew = u32_at(mb + 0x3C) as usize;
+                let msz = u32_at(mb + e_lfanew + 24 + 56) as usize;
+                if tgt >= mb && tgt < mb + msz {
+                    owner = format!("{m} +{:#x}", tgt - mb);
+                    break;
+                }
+            }
+        }
+        if tgt >= base && tgt < base + u32_at(base + 0x3C as usize + base as usize) as usize * 0 + EXE_SIZE.load(Ordering::Relaxed) {
+            owner = format!("exe +{:#x}", tgt - base);
+        }
+        log(&format!(
+            "[stubdump] {name} table=+{rva:#x} qword={q:#x} target={tgt:#x} rva=+{:x} owner={owner}",
+            tgt.wrapping_sub(base)
+        ));
+        if is_readable(tgt, 0x4000) {
+            let mut buf = vec![0u8; 0x4000];
+            std::ptr::copy_nonoverlapping(tgt as *const u8, buf.as_mut_ptr(), buf.len());
+            let path = format!("{dir}\\stubdump_{name}.bin");
+            match OpenOptions::new().create(true).write(true).truncate(true).open(&path) {
+                Ok(mut f) => {
+                    let _ = f.write_all(&buf);
+                    log(&format!("[stubdump] {name} dumped 0x4000 bytes -> {path}"));
+                }
+                Err(e) => log(&format!("[stubdump] {name} write failed: {e}")),
+            }
+        } else {
+            log(&format!("[stubdump] {name} target unreadable"));
+        }
+    }
+    // full initialized image dump (runtime-resolved tables incl. .devirt)
+    let sz = EXE_SIZE.load(Ordering::Relaxed);
+    if sz > 0 {
+        let path = format!("{dir}\\exe_mem.bin");
+        match OpenOptions::new().create(true).write(true).truncate(true).open(&path) {
+            Ok(mut f) => {
+                use std::io::{Seek, SeekFrom};
+                let mut off = 0usize;
+                let mut dumped = 0usize;
+                while off < sz {
+                    let mut mbi: Mbi = std::mem::zeroed();
+                    if raw_virtual_query((base + off) as *const c_void, &mut mbi, std::mem::size_of::<Mbi>()) == 0 {
+                        break;
+                    }
+                    let reg_len = mbi.region_size.min(sz - off);
+                    let readable = mbi.state == 0x1000
+                        && (mbi.protect & 0x100) == 0
+                        && (mbi.protect & 0xff) != 0
+                        && (mbi.protect & 0xff) != 0x01;
+                    if readable {
+                        let mut roff = 0usize;
+                        while roff < reg_len {
+                            let n = (reg_len - roff).min(0x100000);
+                            if is_readable(base + off + roff, n) {
+                                let chunk = std::slice::from_raw_parts((base + off + roff) as *const u8, n);
+                                let _ = f.seek(SeekFrom::Start((off + roff) as u64));
+                                let _ = f.write_all(chunk);
+                                dumped += n;
+                            }
+                            roff += n;
+                        }
+                    }
+                    off += reg_len;
+                }
+                log(&format!(
+                    "[stubdump] full image dump {path}: dumped {dumped:#x} of {sz:#x} bytes"
+                ));
+            }
+            Err(e) => log(&format!("[stubdump] image dump open failed: {e}")),
+        }
+    }
+    // whole-process memory dump (anon VM buffers included) — opt-in via gate file.
+    // Layout: memmap_all.bin = regions written back-to-back (sparse-safe),
+    // memmap_all.txt = one "base size file_offset" line per dumped region.
+    if std::path::Path::new(r"C:\Users\semae\AppData\Local\Temp\opencode\do_full_dump.txt").exists() {
+        let dir_all = r"C:\Users\semae\AppData\Local\Temp\opencode";
+        let path = format!("{dir_all}\\memmap_all.bin");
+        let idx_path = format!("{dir_all}\\memmap_all.txt");
+        if let (Ok(mut f), Ok(mut idx)) = (
+            OpenOptions::new().create(true).write(true).truncate(true).open(&path),
+            OpenOptions::new().create(true).write(true).truncate(true).open(&idx_path),
+        ) {
+            use std::io::Seek;
+            let mut addr = 0x10000usize;
+            let mut regions = 0usize;
+            let mut total = 0usize;
+            let mut file_off = 0u64;
+            while addr < 0x7fff_0000_0000 {
+                let mut mbi: Mbi = std::mem::zeroed();
+                if raw_virtual_query(addr as *const c_void, &mut mbi, std::mem::size_of::<Mbi>()) == 0 {
+                    break;
+                }
+                let rbase = mbi.base;
+                let rlen = mbi.region_size;
+                let readable = mbi.state == 0x1000
+                    && (mbi.protect & 0x100) == 0
+                    && (mbi.protect & 0xff) != 0
+                    && (mbi.protect & 0xff) != 0x01;
+                if readable && is_readable(rbase, rlen as usize) {
+                    let mut roff = 0usize;
+                    while roff < rlen as usize {
+                        let n = ((rlen as usize) - roff).min(0x100000);
+                        let chunk = std::slice::from_raw_parts((rbase + roff) as *const u8, n);
+                        if f.write_all(chunk).is_err() {
+                            break;
+                        }
+                        roff += n;
+                    }
+                    let _ = writeln!(idx, "{rbase:x} {rlen:x} {file_off:x}");
+                    file_off += rlen as u64;
+                    regions += 1;
+                    total += rlen as usize;
+                } else {
+                    // log skipped regions too (with prot) so nothing disappears
+                    let _ = writeln!(idx, "{rbase:x} {rlen:x} -{:x}", mbi.protect);
+                }
+                addr = rbase.saturating_add(rlen).max(addr + 0x1000);
+            }
+            log(&format!(
+                "[stubdump] whole-process dump {path}: {regions} regions, {total:#x} bytes"
+            ));
+        }
+    }
+}
+
+unsafe fn start_watchdog() {
+    if WATCHDOG_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| {
+        let mut n: u64 = 0;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            n += 1;
+            unsafe {
+                wd_scan(b"ZZMARKZZ98765", "WD-MARK", n <= 3);
+                wd_scan(b"##secure_password", "WD-LABEL", n <= 3);
+                if n == 3 {
+                    dump_stub_tables("");
+                }
+            }
+        }
+    });
+}
+
+static DRIVER_STARTED: AtomicBool = AtomicBool::new(false);
+
+unsafe fn u32_fn(name: &[u8]) -> usize {
+    let m = GetModuleHandleA(b"user32.dll\0".as_ptr());
+    if m.is_null() {
+        return 0;
+    }
+    GetProcAddress(m, name.as_ptr()) as usize
+}
+
+unsafe extern "system" fn enum_win_cb(hwnd: *mut c_void, lparam: isize) -> i32 {
+    let gw = u32_fn(b"GetWindowThreadProcessId\0");
+    let iv = u32_fn(b"IsWindowVisible\0");
+    if gw == 0 || iv == 0 {
+        return 0;
+    }
+    let f_gw: unsafe extern "system" fn(*mut c_void, *mut u32) -> u32 = std::mem::transmute(gw);
+    let f_iv: unsafe extern "system" fn(*mut c_void) -> i32 = std::mem::transmute(iv);
+    let mut pid = 0u32;
+    f_gw(hwnd, &mut pid);
+    if pid == std::process::id() && f_iv(hwnd) != 0 {
+        *(lparam as *mut *mut c_void) = hwnd;
+        return 0;
+    }
+    1
+}
+
+unsafe fn find_main_window() -> *mut c_void {
+    let ew = u32_fn(b"EnumWindows\0");
+    if ew == 0 {
+        return std::ptr::null_mut();
+    }
+    let f: unsafe extern "system" fn(
+        unsafe extern "system" fn(*mut c_void, isize) -> i32,
+        isize,
+    ) -> i32 = std::mem::transmute(ew);
+    let mut out: *mut c_void = std::ptr::null_mut();
+    f(enum_win_cb, &mut out as *mut *mut c_void as isize);
+    out
+}
+
+unsafe fn post_char(hwnd: *mut c_void, ch: u32) {
+    let pm = u32_fn(b"PostMessageA\0");
+    if pm == 0 {
+        return;
+    }
+    let f: unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> i32 = std::mem::transmute(pm);
+    f(hwnd, 0x102, ch as usize, 0);
+}
+
+unsafe fn post_key_seq(hwnd: *mut c_void, ch: u8) {
+    let pm = u32_fn(b"PostMessageA\0");
+    if pm == 0 {
+        return;
+    }
+    let f: unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> i32 = std::mem::transmute(pm);
+    let vk: u32 = if ch.is_ascii_lowercase() {
+        (ch - 32) as u32
+    } else {
+        ch as u32
+    };
+    f(hwnd, 0x100, vk as usize, 1);
+    f(hwnd, 0x102, ch as usize, 1);
+    f(hwnd, 0x101, vk as usize, 0xC0000001u32 as isize);
+}
+
+unsafe fn win_info(hwnd: *mut c_void, base: usize) -> String {
+    let gcn = u32_fn(b"GetClassNameA\0");
+    let gwt = u32_fn(b"GetWindowTextA\0");
+    let gwl = u32_fn(b"GetWindowLongPtrA\0");
+    let mut cls = [0u8; 128];
+    let mut txt = [0u8; 128];
+    if gcn != 0 {
+        let f: unsafe extern "system" fn(*mut c_void, *mut u8, i32) -> i32 =
+            std::mem::transmute(gcn);
+        f(hwnd, cls.as_mut_ptr(), 128);
+    }
+    if gwt != 0 {
+        let f: unsafe extern "system" fn(*mut c_void, *mut u8, i32) -> i32 =
+            std::mem::transmute(gwt);
+        f(hwnd, txt.as_mut_ptr(), 128);
+    }
+    let wp = if gwl != 0 {
+        let f: unsafe extern "system" fn(*mut c_void, i32) -> isize = std::mem::transmute(gwl);
+        f(hwnd, -4) as usize
+    } else {
+        0
+    };
+    format!(
+        "hwnd={hwnd:?} cls={:?} title={:?} wndproc={wp:#x} target={:#x} match={}",
+        safe_cstr(cls.as_ptr(), 127),
+        safe_cstr(txt.as_ptr(), 127),
+        base + 0x4f120,
+        wp == base + 0x4f120
+    )
+}
+
+const CMD_PATH: &str = r"C:\Users\semae\AppData\Local\Temp\oc\hijack\run42_vmp\cmd.txt";
+
+/// Per-process command file: <self dir>\cmd_p.txt — avoids CMD_PATH races
+/// between multiple crackme instances running different proxy builds.
+unsafe fn per_process_cmd_path() -> String {
+    static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let mut name = [0u16; 512];
+            let n = GetModuleFileNameW(std::ptr::null_mut(), name.as_mut_ptr(), 512);
+            let path = String::from_utf16_lossy(&name[..n as usize]);
+            let dir = std::path::Path::new(&path)
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_default();
+            dir.join("cmd_p.txt").to_string_lossy().into_owned()
+        })
+        .clone()
+}
+
+unsafe fn read_u8_g(base: usize, off: usize) -> u8 {
+    if base != 0 && is_readable(base + off, 1) {
+        *((base + off) as *const u8)
+    } else {
+        0xFF
+    }
+}
+
+// Passive command watcher. Polls CMD_PATH; never types on its own.
+unsafe fn start_driver() {
+    if DRIVER_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| {
+        let mut hwnd = std::ptr::null_mut();
+        for _ in 0..180 {
+            hwnd = unsafe { find_main_window() };
+            if !hwnd.is_null() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        let base = EXE_BASE.load(Ordering::Relaxed);
+        log(&format!("DRV hwnd={hwnd:?}"));
+        if hwnd.is_null() {
+            log("DRV no window found");
+            return;
+        }
+        // window up => vmpinit done; give it a beat, then dump VM stub tables
+        std::thread::sleep(std::time::Duration::from_millis(3000));
+        unsafe { dump_stub_tables("") };
+        log(&format!("DRV info {}", unsafe { win_info(hwnd, base) }));
+        let mut last_cmd = String::new();
+        let mut last_plen = u32::MAX;
+        let mut last_copy = String::new();
+        let mut last_res = String::new();
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let plen = unsafe { read_u32_g(base, 0xadca0) };
+            let copy = unsafe { read_cstr_g(base, 0xadb90, 160) };
+            let res = unsafe { read_cstr_g(base, 0xad8a0, 200) };
+            if plen != last_plen || copy != last_copy || res != last_res {
+                last_plen = plen;
+                last_copy = copy.clone();
+                last_res = res.clone();
+                let fe9 = unsafe { read_u8_g(base, 0xad9e9) };
+                let wrong = unsafe { read_u32_g(base, 0xadb80) };
+                log(&format!(
+                    "STATE plen={plen} fE9={fe9:#x} wrong={wrong:#x} copy90={copy:?} res={res:?}"
+                ));
+                if plen != 0 {
+                    // LIVE artifact dump while the check state is fresh
+                    let rd = |va: usize, n: usize| -> Vec<u8> {
+                        if unsafe { is_readable(va, n) } {
+                            unsafe { std::slice::from_raw_parts(va as *const u8, n) }.to_vec()
+                        } else {
+                            Vec::new()
+                        }
+                    };
+                    let objp = {
+                        let d = rd(base + 0xadd80, 8);
+                        if d.len() == 8 {
+                            usize::from_le_bytes(d.try_into().unwrap())
+                        } else {
+                            0
+                        }
+                    };
+                    let inpa = {
+                        let d = rd(base + 0xadca8, 8);
+                        if d.len() == 8 {
+                            usize::from_le_bytes(d.try_into().unwrap())
+                        } else {
+                            0
+                        }
+                    };
+                    let blob = rd(0x14009fe11, 0x100);
+                    DEBUG_PROBE.store(inpa & !0xfff, Ordering::Relaxed);
+                    let instr = safe_hex(inpa as *const u8, 16, 32);
+                    let objstr = safe_cstr(objp as *const u8, 0x80);
+                    DEBUG_PROBE.store(0, Ordering::Relaxed);
+                    log(&format!(
+                        "LIVE plen={plen} objp={objp:#x} inpa={inpa:#x} instr={instr} objhead={objstr:?} bloblen={} blob={}",
+                        blob.len(),
+                        blob.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                    ));
+                    if objp != 0 {
+                        let d = rd(objp, 0x200);
+                        log(&format!(
+                            "OBJ {}",
+                            d.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                        ));
+                    }
+                    if inpa != 0 {
+                        let d = rd(inpa.wrapping_sub(0x20), 0x60);
+                        log(&format!(
+                            "STR {}",
+                            d.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                        ));
+                    }
+                    let d2 = rd(inpa, 0x40);
+                    log(&format!(
+                        "STRAT inpa={inpa:#x} n={} {}",
+                        d2.len(),
+                        d2.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                    ));
+                    if objp != 0 {
+                        let ob = rd(objp, 0x400);
+                        // log every printable run >= 4 chars inside the object
+                        let mut run = Vec::new();
+                        let mut run_at = 0usize;
+                        for (i, &b) in ob.iter().enumerate() {
+                            if (32..127).contains(&b) {
+                                if run.is_empty() {
+                                    run_at = i;
+                                }
+                                run.push(b);
+                            } else {
+                                if run.len() >= 4 {
+                                    log(&format!(
+                                        "OBJSTR +{run_at:#x}: {}",
+                                        String::from_utf8_lossy(&run)
+                                    ));
+                                }
+                                run.clear();
+                            }
+                        }
+                        if run.len() >= 4 {
+                            log(&format!("OBJSTR +{run_at:#x}: {}", String::from_utf8_lossy(&run)));
+                        }
+                    }
+                    let dd = rd(base + 0xad800, 0x800);
+                    log(&format!(
+                        "DATA {}",
+                        dd.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                    ));
+                    unsafe { dump_vmpdata(&format!("LIVE plen={plen}")) };
+                }
+            }
+            let cmd = std::fs::read_to_string(per_process_cmd_path())
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if cmd.is_empty() || cmd == last_cmd {
+                continue;
+            }
+            last_cmd = cmd.clone();
+            log(&format!("CMD {cmd:?}"));
+            if cmd == "state" {
+                let fe9 = unsafe { read_u8_g(base, 0xad9e9) };
+                let wrong = unsafe { read_u32_g(base, 0xadb80) };
+                let obj = unsafe {
+                    if is_readable(base + 0xadd80, 8) {
+                        *((base + 0xadd80) as *const usize)
+                    } else {
+                        0
+                    }
+                };
+                log(&format!(
+                    "STATE! plen={plen} fE9={fe9:#x} wrong={wrong:#x} obj={obj:#x} copy90={copy:?} res={res:?}"
+                ));
+            } else if cmd == "clear" {
+                for _ in 0..80 {
+                    unsafe { post_key_seq(hwnd, 8) };
+                    std::thread::sleep(std::time::Duration::from_millis(12));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                log(&format!(
+                    "CMD clear -> plen={}",
+                    unsafe { read_u32_g(base, 0xadca0) }
+                ));
+            } else if cmd == "enter" {
+                unsafe { post_key_seq(hwnd, 13) };
+                log("CMD enter sent");
+            } else if let Some(text) = cmd.strip_prefix("chars ") {
+                for ch in text.bytes() {
+                    unsafe { post_char(hwnd, ch as u32) };
+                    std::thread::sleep(std::time::Duration::from_millis(45));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                log(&format!(
+                    "CMD chars {text:?} -> plen={}",
+                    unsafe { read_u32_g(base, 0xadca0) }
+                ));
+            } else if let Some(k) = cmd.strip_prefix("key ") {
+                if let Ok(vk) = k.trim().parse::<u8>() {
+                    unsafe { post_key_seq(hwnd, vk) };
+                    log(&format!("CMD key vk={vk} sent"));
+                }
+            } else if let Some(text) = cmd.strip_prefix("type ") {
+                for ch in text.bytes() {
+                    unsafe { post_key_seq(hwnd, ch) };
+                    std::thread::sleep(std::time::Duration::from_millis(45));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                log(&format!(
+                    "CMD type {text:?} -> plen={}",
+                    unsafe { read_u32_g(base, 0xadca0) }
+                ));
+            } else if cmd.starts_with("callverify ") {
+                let cand = cmd[11..].trim().to_string();
+                let base = EXE_BASE.load(Ordering::Relaxed);
+                if base == 0 {
+                    log("callverify: no base");
+                } else {
+                    let cb: [u8; 16] = {
+                        let mut b = [0u8; 16];
+                        for (k, ch) in cand.bytes().take(16).enumerate() {
+                            b[k] = ch;
+                        }
+                        b
+                    };
+                    let plen = cand.len().min(16) as u32;
+                    unsafe {
+                        let mut b8 = [0u8; 8];
+                        let inptr = if uc_read_q(base + 0xadca8, &mut b8) {
+                            u64::from_le_bytes(b8)
+                        } else {
+                            0
+                        };
+                        let inptr2 = if uc_read_q(base + 0xadcb0, &mut b8) {
+                            u64::from_le_bytes(b8)
+                        } else {
+                            0
+                        };
+                        log(&format!("callverify: inptr1={inptr:#x} inptr2={inptr2:#x}"));
+                        if inptr != 0 && is_readable(inptr as usize, 16) {
+                            std::ptr::copy_nonoverlapping(cb.as_ptr(), inptr as *mut u8, 16);
+                        }
+                        if inptr2 != 0 && is_readable(inptr2 as usize, 16) {
+                            std::ptr::copy_nonoverlapping(cb.as_ptr(), inptr2 as *mut u8, 16);
+                        }
+                        std::ptr::copy_nonoverlapping(cb.as_ptr(), (base + 0xad880) as *mut u8, 16);
+                        std::ptr::copy_nonoverlapping(cb.as_ptr(), (base + 0xadb90) as *mut u8, 16);
+                        *((base + 0xadca0) as *mut u32) = plen;
+                    }
+                    log(&format!("callverify: candidate={cand:?} plen={plen} written, calling +0x86dc0"));
+                    let ct: unsafe extern "system" fn(
+                        *const c_void,
+                        usize,
+                        usize,
+                        *mut c_void,
+                        u32,
+                        *mut u32,
+                    ) -> *mut c_void = std::mem::transmute(GetProcAddress(
+                        GetModuleHandleA(b"kernel32.dll\0".as_ptr()),
+                        b"CreateThread\0".as_ptr(),
+                    ));
+                    let h = ct(std::ptr::null(), 0x40000, base + 0x86dc0, std::ptr::null_mut(), 0, std::ptr::null_mut());
+                    log(&format!("callverify: thread={h:?}"));
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    unsafe {
+                        if is_readable(base + 0xad8a0, 0x100) {
+                            let d = std::slice::from_raw_parts((base + 0xad8a0) as *const u8, 0x100);
+                            let mut lines = String::new();
+                            for off in (0..0x100).step_by(32) {
+                                let sl = &d[off..off + 32];
+                                let hex: String = sl.iter().map(|b| format!("{b:02x}")).collect();
+                                let asc: String = sl.iter().map(|b| if (0x20..0x7f).contains(b) { *b as char } else { '.' }).collect();
+                                lines.push_str(&format!("\nRES +{:x}: {} {}", 0xad8a0 + off, hex, asc));
+                            }
+                            log(&lines);
+                        }
+                        let mut b8 = [0u8; 8];
+                        let h1 = if uc_read_q(base + 0xad9e0, &mut b8) { u64::from_le_bytes(b8) } else { 0 };
+                        let h2 = if uc_read_q(base + 0xada38, &mut b8) { u64::from_le_bytes(b8) } else { 0 };
+                        log(&format!(
+                            "callverify: inputhash={h1:#018x} expectedhash={h2:#018x} plen_now={} wrong={} fE9={}",
+                            u32_at(base + 0xadca0),
+                            u32_at(base + 0xadb80),
+                            u32_at(base + 0xad9e9),
+                        ));
+                    }
+                }
+            } else if cmd == "fulldump" {
+                // page-granular dump of ALL committed memory incl. TEBs/TLS arrays
+                std::thread::spawn(move || unsafe {
+                    let dir = self_dir();
+                    let dump_path = format!("{dir}/fulldump.bin");
+                    let idx_path = format!("{dir}/fulldump.txt");
+                    let tls_path = format!("{dir}/fulldump_tls.txt");
+                    let qv: unsafe extern "system" fn(usize, *mut u8, usize) -> usize =
+                        std::mem::transmute(GetProcAddress(
+                            GetModuleHandleA(b"kernel32.dll\0".as_ptr()),
+                            b"VirtualQuery\0".as_ptr(),
+                        ));
+                    use std::io::Write as IoWrite;
+                    let mut out = match std::fs::File::create(&dump_path) {
+                        Ok(f) => std::io::BufWriter::new(f),
+                        Err(e) => {
+                            log(&format!("fulldump: create failed: {e}"));
+                            return;
+                        }
+                    };
+                    let mut idx = match std::fs::File::create(&idx_path) {
+                        Ok(f) => std::io::BufWriter::new(f),
+                        Err(_) => return,
+                    };
+                    let mut addr = 0x10000usize;
+                    let mut buf = [0u8; 48];
+                    let mut total_bytes = 0u64;
+                    let mut page = vec![0u8; 0x1000];
+                    let mut cur_base = 0usize;
+                    let mut cur_foff = 0u64;
+                    let mut cur_len = 0u64;
+                    let mut have_run = false;
+                    while qv(addr, buf.as_mut_ptr(), 48) == 48 {
+                        let mbase = usize::from_le_bytes(buf[0..8].try_into().unwrap());
+                        let msize = usize::from_le_bytes(buf[24..32].try_into().unwrap());
+                        let state = u32::from_le_bytes(buf[32..36].try_into().unwrap());
+                        if state == 0x1000 {
+                            let mut pa = mbase;
+                            let end = mbase + msize;
+                            while pa < end {
+                                let read_ok = is_readable(pa, 0x1000);
+                                if read_ok {
+                                    if !(have_run && cur_base + cur_len as usize == pa) {
+                                        if have_run {
+                                            let _ = writeln!(idx, "{cur_base:#x} {cur_len:#x} {cur_foff:#x}");
+                                        }
+                                        cur_base = pa;
+                                        cur_foff = total_bytes;
+                                        cur_len = 0;
+                                        have_run = true;
+                                    }
+                                    cur_len += 0x1000;
+                                    let src = std::slice::from_raw_parts(pa as *const u8, 0x1000);
+                                    page.copy_from_slice(src);
+                                    let _ = out.write_all(&page);
+                                    total_bytes += 0x1000;
+                                } else {
+                                    if have_run {
+                                        let _ = writeln!(idx, "{cur_base:#x} {cur_len:#x} {cur_foff:#x}");
+                                        have_run = false;
+                                    }
+                                    let _ = writeln!(idx, "{pa:#x} 0x1000 -hole");
+                                }
+                                pa += 0x1000;
+                            }
+                        }
+                        addr = mbase + msize;
+                        if addr < mbase {
+                            break;
+                        }
+                    }
+                    if have_run {
+                        let _ = writeln!(idx, "{cur_base:#x} {cur_len:#x} {cur_foff:#x}");
+                    }
+                    let _ = out.flush();
+                    let _ = idx.flush();
+                    log(&format!("fulldump: written {total_bytes:#x} bytes to {dump_path}"));
+
+                    // TLS: enumerate threads, dump TEB->ThreadLocalStoragePointer
+                    let mut tls = match std::fs::File::create(&tls_path) {
+                        Ok(f) => std::io::BufWriter::new(f),
+                        Err(_) => return,
+                    };
+                    let snapshot = CreateToolhelp32Snapshot(0x2, 0);
+                    if snapshot as isize > 0 {
+                        let mut te: ThreadEntry32 = std::mem::zeroed();
+                        te.dwsize = std::mem::size_of::<ThreadEntry32>() as u32;
+                        let mypid = GetCurrentProcessId();
+                        let mut n = Thread32First(snapshot as isize, &mut te);
+                        while n != 0 {
+                            if te.owner_pid == mypid {
+                                let ot: unsafe extern "system" fn(u32, u32, u32) -> isize =
+                                    std::mem::transmute(GetProcAddress(
+                                        GetModuleHandleA(b"kernel32.dll\0".as_ptr()),
+                                        b"OpenThread\0".as_ptr(),
+                                    ));
+                                let h = ot(0x1F03FF, 0, te.tid);
+                                if h as usize > 0 {
+                                    let nqit: unsafe extern "system" fn(
+                                        isize,
+                                        u32,
+                                        *mut c_void,
+                                        u32,
+                                        *mut c_void,
+                                    ) -> i32 = std::mem::transmute(GetProcAddress(
+                                        GetModuleHandleA(b"ntdll.dll\0".as_ptr()),
+                                        b"NtQueryInformationThread\0".as_ptr(),
+                                    ));
+                                    #[repr(C)]
+                                    struct TBI {
+                                        exit: *mut c_void,
+                                        tebbase: *mut c_void,
+                                        cli: *mut c_void,
+                                        affin: usize,
+                                        pri: isize,
+                                        basepri: isize,
+                                    }
+                                    let mut tbi: TBI = std::mem::zeroed();
+                                    let st = nqit(h as isize, 0, &mut tbi as *mut TBI as *mut c_void, std::mem::size_of::<TBI>() as u32, std::ptr::null_mut());
+                                    if st == 0 {
+                                        let teb = tbi.tebbase as usize;
+                                        let _ = writeln!(tls, "tid={:#x} teb={teb:#x}", te.tid);
+                                        if is_readable(teb, 0x1000) {
+                                            let tlsp = u64_at(teb + 0x58);
+                                            let _ = writeln!(tls, "  tlsp={tlsp:#x}");
+                                            if tlsp != 0 && is_readable(tlsp as usize, 8 * 64) {
+                                                for slot in 0..64usize {
+                                                    let p = u64_at(tlsp as usize + slot * 8);
+                                                    if p != 0 && is_readable(p as usize, 64) {
+                                                        let mut s = [0u8; 64];
+                                                        std::ptr::copy_nonoverlapping(p as *const u8, s.as_mut_ptr(), 64);
+                                                        let hex: String = s.iter().map(|b| format!("{b:02x}")).collect();
+                                                        let _ = writeln!(tls, "  slot[{slot}] = {p:#x} : {hex}");
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let ch: unsafe extern "system" fn(isize) -> i32 =
+                                        std::mem::transmute(GetProcAddress(
+                                            GetModuleHandleA(b"ntdll.dll\0".as_ptr()),
+                                            b"NtClose\0".as_ptr(),
+                                        ));
+                                    let _ = ch(h as isize);
+                                }
+                            }
+                            n = Thread32Next(snapshot as isize, &mut te);
+                        }
+                        let ch2: unsafe extern "system" fn(isize) -> i32 =
+                            std::mem::transmute(GetProcAddress(
+                                GetModuleHandleA(b"ntdll.dll\0".as_ptr()),
+                                b"NtClose\0".as_ptr(),
+                            ));
+                        let _ = ch2(snapshot as isize);
+                    }
+                    let _ = tls.flush();
+                    log("fulldump: tls dump done");
+                });
+                log("fulldump started (may take ~30s)");
+            } else if cmd == "brute" {
+                // hex dump the .data region around the auth globals so we can
+                // locate the password buffer the verify function reads
+                for (off, n) in [(0xad800usize, 0x800usize)] {
+                    if is_readable(base + off, n) {
+                        let data = std::slice::from_raw_parts((base + off) as *const u8, n);
+                        let mut lines = String::new();
+                        for chunk_off in (0..n).step_by(32) {
+                            let slice = &data[chunk_off..(chunk_off + 32).min(n)];
+                            let hex: String = slice.iter().map(|b| format!("{b:02x}")).collect();
+                            let ascii: String = slice
+                                .iter()
+                                .map(|b| if (0x20..0x7f).contains(b) { *b as char } else { '.' })
+                                .collect();
+                            lines.push_str(&format!(
+                                "DUMPINPUT +{:x}: {} {}\n",
+                                off + chunk_off,
+                                hex,
+                                ascii
+                            ));
+                        }
+                        log(&lines);
+                    } else {
+                        log(&format!("DUMPINPUT +{off:x} unreadable"));
+                    }
+                }
+            } else if cmd == "trace on" {
+                TRACE_ACTIVE.store(true, Ordering::SeqCst);
+                log("CMD trace ON");
+            } else if cmd == "trace off" {
+                TRACE_ACTIVE.store(false, Ordering::SeqCst);
+                log("CMD trace OFF");
+            } else {
+                log(&format!("CMD unknown {cmd:?}"));
+            }
+            let _ = std::fs::write(per_process_cmd_path(), "");
+        }
+    });
+}
+
+unsafe fn read_u32_g(base: usize, off: usize) -> u32 {
+    if base != 0 && is_readable(base + off, 4) {
+        *((base + off) as *const u32)
+    } else {
+        0xFFFF_FFFF
+    }
+}
+
+unsafe fn read_cstr_g(base: usize, off: usize, n: usize) -> String {
+    if base != 0 {
+        safe_cstr((base + off) as *const u8, n)
+    } else {
+        String::new()
+    }
+}
+
+unsafe fn dict_driver(hwnd: *mut c_void, base: usize) {
+    post_char(hwnd, 13);
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    for _ in 0..32 {
+        post_char(hwnd, 8);
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    log(&format!(
+        "DRV after clear pwd_len={}",
+        read_u32_g(base, 0xadca0)
+    ));
+    for (idx, cand) in DICT.iter().enumerate() {
+        let len_before = read_u32_g(base, 0xadca0);
+        if len_before != 0 && len_before < 0x1000 {
+            for _ in 0..len_before {
+                post_char(hwnd, 8);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        for ch in cand.bytes() {
+            post_char(hwnd, ch as u32);
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let typed_len = read_u32_g(base, 0xadca0);
+        post_char(hwnd, 13);
+        std::thread::sleep(std::time::Duration::from_millis(1600));
+        let msg = read_cstr_g(base, 0xadb90, 120);
+        let res = read_cstr_g(base, 0xad8a0, 120);
+        let fe9 = if base != 0 && is_readable(base + 0xad9e9, 1) {
+            *((base + 0xad9e9) as *const u8)
+        } else {
+            0xFF
+        };
+        log(&format!(
+            "DRV[{idx}] cand={cand:?} typed_len={typed_len} copy90={msg:?} res={res:?} fE9={fe9:#x}"
+        ));
+        if (!msg.is_empty() && msg != "Wrong password.\n") || fe9 == 1 {
+            log(&format!("DRV FOUND password={cand:?}"));
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    log("DRV dict exhausted");
+}
+
+unsafe fn dump_obj_at(base: usize, tag: &str) {
+    if base == 0 || !is_readable(base + 0xADD80, 8) {
+        return;
+    }
+    let objp = *((base + 0xADD80) as *const usize);
+    if objp == 0 {
+        return;
+    }
+    let vp_fn: unsafe extern "system" fn(*mut c_void, usize, u32, *mut u32) -> i32 =
+        if O_VP != 0 {
+            std::mem::transmute(O_VP)
+        } else {
+            VirtualProtect
+        };
+    let mut old0 = 0u32;
+    let obj_r = is_readable(objp, 0x400);
+    if !obj_r {
+        let _ = vp_fn(objp as *mut c_void, 0x1000, 0x04, &mut old0);
+    }
+    if is_readable(objp, 0x400) {
+        log(&format!(
+            "{tag} obj={objp:#x} hex={}",
+            safe_hex(objp as *const u8, 0x400, 0x400)
+        ));
+    }
+    let meta = *(objp as *const usize);
+    if meta >= 0x10000 {
+        let mut oldp = 0u32;
+        let was_r = is_readable(meta, 0x1000);
+        if !was_r {
+            let _ = vp_fn(meta as *mut c_void, 0x1000, 0x04, &mut oldp);
+        }
+        if is_readable(meta, 0x1000) {
+            log(&format!(
+                "{tag} META ptr={meta:#x} asc={:?} hex={}",
+                safe_ascii(meta as *const u8, 0x400, 0x400),
+                safe_hex(meta as *const u8, 0x100, 0x100)
+            ));
+        }
+        if !was_r {
+            let mut tmp = 0u32;
+            let _ = vp_fn(meta as *mut c_void, 0x1000, oldp, &mut tmp);
+        }
+    }
+    for i in 0..8 {
+        if !is_readable(objp + 8 + i * 8, 8) {
+            continue;
+        }
+        let sp = *((objp + 8 + i * 8) as *const usize);
+        if sp < 0x10000 {
+            continue;
+        }
+        let mut oldp = 0u32;
+        let was_r = is_readable(sp, 0x1000);
+        if !was_r {
+            let _ = vp_fn(sp as *mut c_void, 0x1000, 0x04, &mut oldp);
+        }
+        if is_readable(sp, 0x1000) {
+            log(&format!(
+                "{tag} SHARD{i} ptr={sp:#x} asc={:?} hex={}",
+                safe_ascii(sp as *const u8, 0x400, 0x400),
+                safe_hex(sp as *const u8, 0x100, 0x100)
+            ));
+        }
+        if !was_r {
+            let mut tmp = 0u32;
+            let _ = vp_fn(sp as *mut c_void, 0x1000, oldp, &mut tmp);
+        }
+    }
+    if !obj_r {
+        let mut tmp = 0u32;
+        let _ = vp_fn(objp as *mut c_void, 0x1000, old0, &mut tmp);
+    }
+}
+
 extern "system" fn hk_virtual_protect(
     addr: *mut c_void,
     size: usize,
@@ -1915,10 +3855,15 @@ extern "system" fn hk_virtual_protect(
     old_prot: *mut u32,
 ) -> i32 {
     unsafe {
+        start_driver();
+        if TRACE_ACTIVE.load(Ordering::Relaxed) {
+            start_watchdog();
+        }
         let f: extern "system" fn(*mut c_void, usize, u32, *mut u32) -> i32 =
             std::mem::transmute(O_VP);
         let ret = f(addr, size, new_prot, old_prot);
 
+        if TRACE_ACTIVE.load(Ordering::Relaxed) {
         if let Some(_g) = HookGuard::enter() {
             let base = EXE_BASE.load(Ordering::Relaxed);
             let obj_ptr = if base != 0 && is_readable(base + 0xadd80, 8) {
@@ -1941,6 +3886,62 @@ extern "system" fn hk_virtual_protect(
             if targets_obj {
                 if ret != 0 && new_prot == 0x04 {
                     capture_shard_pages(obj_ptr);
+                    {
+                        static LAST_SCAN: AtomicUsize = AtomicUsize::new(0);
+                        static SCAN_DONE: AtomicBool = AtomicBool::new(false);
+                        if false && !SCAN_DONE.load(Ordering::Relaxed)
+                            && !SCAN_RUNNING.swap(true, Ordering::Relaxed)
+                        {
+                            let now = GetTickCount() as usize;
+                            let last = LAST_SCAN.load(Ordering::Relaxed);
+                            if last == 0 || now.wrapping_sub(last) > 15000 {
+                                LAST_SCAN.store(now, Ordering::Relaxed);
+                                std::thread::spawn(move || {
+                                    let hits = unsafe { find_marker(b"ZZMARKZZ98765") };
+                                    for h in &hits {
+                                        log(&format!(
+                                            "INPUTBUF-IDLE hit VA={h:#x} ctx={:?}",
+                                            unsafe { safe_cstr(*h as *const u8, 64) }
+                                        ));
+                                    }
+                                    log(&format!("INPUTBUF-IDLE scan hits={}", hits.len()));
+                                    for h in hits.iter().take(8) {
+                                        let ctx_addr = h.saturating_sub(0x100);
+                                        log(&format!(
+                                            "INPUTCTX hit={h:#x} hex={}",
+                                            unsafe { safe_hex(ctx_addr as *const u8, 0x300, 0x300) }
+                                        ));
+                                    }
+                                    let mut use_hits = hits;
+                                    if use_hits.is_empty() {
+                                        let xhits =
+                                            unsafe { find_marker_xform(b"ZZMARKZZ98765") };
+                                        log(&format!(
+                                            "INPUTBUF-IDLE xform hits={}",
+                                            xhits.len()
+                                        ));
+                                        use_hits = xhits;
+                                    }
+                                    if !use_hits.is_empty() {
+                                        let mut pick = use_hits[0];
+                                        for h in &use_hits {
+                                            if is_readable(*h + 13, 1)
+                                                && *(((*h + 13) as *const u8)) == 0
+                                            {
+                                                pick = *h;
+                                                break;
+                                            }
+                                        }
+                                        INPUTBUF_ADDR.store(pick, Ordering::Relaxed);
+                                        SCAN_DONE.store(true, Ordering::Relaxed);
+                                    }
+                                    SCAN_RUNNING.store(false, Ordering::Relaxed);
+                                });
+                            } else {
+                                SCAN_RUNNING.store(false, Ordering::Relaxed);
+                            }
+                        }
+                    }
                 }
                 if TRACE_ACTIVE.load(Ordering::Relaxed) || new_prot == 0x01 {
                     let callers = caller_rvas(1, 6);
@@ -1985,6 +3986,171 @@ extern "system" fn hk_virtual_protect(
                             && SUBMIT_TRACE.swap(false, Ordering::SeqCst)
                         {
                             log_checksum_state(base, "POST");
+                            if base != 0 {
+                                let msgp = if is_readable(base + 0xADEB0, 8) {
+                                    *((base + 0xADEB0) as *const usize)
+                                } else {
+                                    0
+                                };
+                                let msg = if msgp != 0 && is_readable(msgp, 1) {
+                                    safe_cstr(msgp as *const u8, 200)
+                                } else {
+                                    String::from("<null>")
+                                };
+                                let f_e9 = if is_readable(base + 0xAD9E9, 1) {
+                                    *((base + 0xAD9E9) as *const u8)
+                                } else {
+                                    0xFF
+                                };
+                                let f_eb = if is_readable(base + 0xAD9EB, 1) {
+                                    *((base + 0xAD9EB) as *const u8)
+                                } else {
+                                    0xFF
+                                };
+                                let wrong = if is_readable(base + 0xADB80, 4) {
+                                    *((base + 0xADB80) as *const u32)
+                                } else {
+                                    0xFFFF_FFFF
+                                };
+                                let plen = if is_readable(base + 0xADCA0, 4) {
+                                    *((base + 0xADCA0) as *const u32)
+                                } else {
+                                    0xFFFF_FFFF
+                                };
+                                let q80 = if is_readable(base + 0xADE80, 8) {
+                                    *((base + 0xADE80) as *const usize)
+                                } else {
+                                    0
+                                };
+                                let qe8 = if is_readable(base + 0xADDE8, 8) {
+                                    *((base + 0xADDE8) as *const usize)
+                                } else {
+                                    0
+                                };
+                                let objhex = if obj_ptr != 0 && is_readable(obj_ptr, 0x80) {
+                                    safe_hex(obj_ptr as *const u8, 0x80, 0x80)
+                                } else {
+                                    String::from("<noobj>")
+                                };
+                                log(&format!(
+                                    "AUTHSTATE resMsg={:?} msgPtr={msgp:#x} msg={msg:?} copy90={:?} flagE9={f_e9:#x} flagEB={f_eb:#x} wrong={wrong:#x} plen={plen} q80={q80:#x} qE8={qe8:#x} obj={objhex}",
+                                    safe_cstr((base + 0xAD8A0) as *const u8, 200),
+                                    safe_cstr((base + 0xADB90) as *const u8, 100)
+                                ));
+                            }
+                            if base != 0 {
+                                let mut hits = find_marker(b"ZZMARKZZ98765");
+                                for h in &hits {
+                                    log(&format!(
+                                        "INPUTBUF-CLOSE hit VA={h:#x} hex={}",
+                                        safe_hex(
+                                            h.saturating_sub(0x40) as *const u8,
+                                            0x100,
+                                            0x100
+                                        )
+                                    ));
+                                }
+                                log(&format!("INPUTBUF-CLOSE search done hits={}", hits.len()));
+                                if hits.is_empty() {
+                                    let a = INPUTBUF_ADDR.load(Ordering::Relaxed);
+                                    if a != 0 {
+                                        hits.push(a);
+                                        log(&format!("INPUTBUF-CLOSE using idle-found VA={a:#x}"));
+                                    }
+                                }
+                                if let Some(&buf) = hits.first().filter(|_| false) {
+                                    let _ = buf;
+                                    let objp3 = if is_readable(base + 0xADD80, 8) {
+                                        *((base + 0xADD80) as *const usize)
+                                    } else {
+                                        0
+                                    };
+                                    if objp3 != 0 {
+                                        let handler = base + 0x77D80;
+                                        let outv: usize;
+                                        core::arch::asm!(
+                                            "push rbp",
+                                            "mov rbp, rsp",
+                                            "and rsp, -16",
+                                            "push rbx",
+                                            "push rsi",
+                                            "push rdi",
+                                            "push r12",
+                                            "push r13",
+                                            "push r14",
+                                            "push r15",
+                                            "mov r15, 0",
+                                            "call {h}",
+                                            "pop r15",
+                                            "pop r14",
+                                            "pop r13",
+                                            "pop r12",
+                                            "pop rdi",
+                                            "pop rsi",
+                                            "pop rbx",
+                                            "mov rsp, rbp",
+                                            "pop rbp",
+                                            h = in(reg) handler,
+                                            in("rcx") objp3,
+                                            in("rdx") base + 0x7F130,
+                                            in("r8") base + 0x86640,
+                                            lateout("rax") outv,
+                                        );
+                                        log(&format!(
+                                            "ORACLE trial rax={outv:#x} resMsg={:?}",
+                                            safe_cstr((base + 0xAD8A0) as *const u8, 64)
+                                        ));
+                                    }
+                                }
+                            }
+                            if base != 0 {
+                                let c90 = safe_cstr((base + 0xADB90) as *const u8, 100);
+                                let found = !c90.is_empty() && c90 != "Wrong password.\n";
+                                if found {
+                                    log(&format!(
+                                        "ORACLE FOUND password={c90:?} idx={}",
+                                        DICT_IDX.load(Ordering::Relaxed)
+                                    ));
+                                } else if false && DICT_IDX.load(Ordering::Relaxed) < DICT.len() {
+                                    unsafe {
+                                        let u32mod = GetModuleHandleA(b"user32.dll\0".as_ptr());
+                                        if !u32mod.is_null() {
+                                            let p_find =
+                                                GetProcAddress(u32mod, b"FindWindowA\0".as_ptr());
+                                            let p_post =
+                                                GetProcAddress(u32mod, b"PostMessageA\0".as_ptr());
+                                            if !p_find.is_null() && !p_post.is_null() {
+                                                let f_find: unsafe extern "system" fn(
+                                                    *const u8,
+                                                    *const u8,
+                                                ) -> *mut c_void =
+                                                    std::mem::transmute(p_find);
+                                                let f_post: unsafe extern "system" fn(
+                                                    *mut c_void,
+                                                    u32,
+                                                    usize,
+                                                    isize,
+                                                ) -> i32 = std::mem::transmute(p_post);
+                                                let hwnd = f_find(
+                                                    b"CrackMeGuiClass\0".as_ptr(),
+                                                    std::ptr::null(),
+                                                );
+                                                if !hwnd.is_null() {
+                                                    f_post(hwnd, 0x100, 13, 0);
+                                                    f_post(hwnd, 0x101, 13, 0);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if base != 0 {
+                                dump_obj_at(base, "POSTOBJ");
+                            }
+                            if STEP_ON.load(Ordering::Relaxed) {
+                                step_dump_tail(4_000_000);
+                                STEP_ON.store(false, Ordering::SeqCst);
+                            }
                             let tls_after = tls_slot0_op(false);
                             resume_bg_thread();
                             log(&format!(
@@ -1998,7 +4164,12 @@ extern "system" fn hk_virtual_protect(
                                 format_tamper_state(base)
                             ));
                         }
-                        if is_submit && callers.contains("+0x86e62") && new_prot == 0x04 && base != 0
+                        // DISABLED (rule: no forcing VM/auth state). Canary reset experiment removed.
+                        if false
+                            && is_submit
+                            && callers.contains("+0x86e62")
+                            && new_prot == 0x04
+                            && base != 0
                         {
                             log_checksum_state(base, "PRE");
                             let tls_pre = tls_slot0_op(false);
@@ -2050,6 +4221,133 @@ extern "system" fn hk_virtual_protect(
                             log(&format!(
                                 "Submit[CLEANED mode={mode:#x}] reset canaries/mask/score/env [{tls_str}] before 0x077D80"
                             ));
+                            // STEP arm disabled: TF detected by VM anti-debug (crash)
+                            {
+                                let objp2 = if is_readable(base + 0xADD80, 8) {
+                                    *((base + 0xADD80) as *const usize)
+                                } else {
+                                    0
+                                };
+                                let meta2 = if objp2 != 0 && is_readable(objp2, 8) {
+                                    *(objp2 as *const usize)
+                                } else {
+                                    0
+                                };
+                                let mut shard_ptrs = [0usize; 8];
+                                for i in 0..8 {
+                                    if objp2 != 0 && is_readable(objp2 + 8 + i * 8, 8) {
+                                        shard_ptrs[i] = *((objp2 + 8 + i * 8) as *const usize);
+                                    }
+                                }
+                                let mut tls_arr2: usize = 0;
+                                core::arch::asm!(
+                                    "mov {}, gs:[0x58]",
+                                    out(reg) tls_arr2,
+                                    options(nostack, readonly, preserves_flags)
+                                );
+                                let tls0_2 = if tls_arr2 != 0 && is_readable(tls_arr2, 8) {
+                                    *(tls_arr2 as *const usize)
+                                } else {
+                                    0
+                                };
+                                let peb2 = peb_ptr();
+                                let teb2 = teb_ptr();
+                                let mut out: Vec<u8> = Vec::new();
+                                for v in [base, objp2, meta2, tls_arr2, tls0_2, peb2, teb2] {
+                                    out.extend_from_slice(&v.to_le_bytes());
+                                }
+                                for sp in shard_ptrs {
+                                    out.extend_from_slice(&sp.to_le_bytes());
+                                }
+                                out.extend(snap_read(base + 0xAD000, 0x6000));
+                                out.extend(snap_read(objp2, 0x10000));
+                                out.extend(snap_read(meta2, 0x1000));
+                                for sp in shard_ptrs {
+                                    out.extend(snap_read(sp, 0x1000));
+                                }
+                                out.extend(snap_read(tls0_2, 0x1000));
+                                out.extend(snap_read(tls_arr2, 0x1000));
+                                out.extend(snap_read(peb2, 0x1000));
+                                out.extend(snap_read(teb2, 0x1000));
+                                let _ = std::fs::write(
+                                    r"C:\Users\semae\AppData\Local\Temp\oc\hijack\run41_clean\oracle_snap.bin",
+                                    &out,
+                                );
+                                log(&format!(
+                                    "ORACLE SNAP obj={objp2:#x} tls0={tls0_2:#x} len={}",
+                                    out.len()
+                                ));
+                            }
+                            {
+                                let marker: &[u8] = b"ZZMARKZZ98765";
+                                let mut hits: Vec<usize> = Vec::new();
+                                let mut mbi: Mbi = std::mem::zeroed();
+                                let mut addr = 0x10000usize;
+                                while addr < 0x1_0000_0000 && hits.len() < 20 && INPUTBUF_ADDR.load(Ordering::Relaxed) == 0 {
+                                    let r = VirtualQuery(
+                                        addr as *const c_void,
+                                        &mut mbi,
+                                        std::mem::size_of::<Mbi>(),
+                                    );
+                                    if r == 0 {
+                                        break;
+                                    }
+                                    let region_end = mbi.base.saturating_add(mbi.region_size);
+                                    let prot_ok = (mbi.protect & 0xFF) != 0
+                                        && (mbi.protect & 0xFF) != 0x01
+                                        && (mbi.protect & 0x100) == 0;
+                                    if mbi.state == 0x1000 && prot_ok && mbi.ty == 0x20000 {
+                                        let mut a = mbi.base;
+                                        while a < region_end {
+                                            if is_readable(a, 0x1000) {
+                                                let slice =
+                                                    std::slice::from_raw_parts(a as *const u8, 0x1000);
+                                                for w in slice.windows(marker.len()) {
+                                                    if w == marker {
+                                                        hits.push(w.as_ptr() as usize);
+                                                    }
+                                                }
+                                            }
+                                            a = a.saturating_add(0x1000);
+                                        }
+                                    }
+                                    if region_end <= addr {
+                                        break;
+                                    }
+                                    addr = region_end;
+                                }
+                                for h in &hits {
+                                    log(&format!(
+                                        "INPUTBUF hit VA={h:#x} hex={}",
+                                        safe_hex(
+                                            h.saturating_sub(0x40) as *const u8,
+                                            0x100,
+                                            0x100
+                                        )
+                                    ));
+                                }
+                                log(&format!("INPUTBUF search done hits={}", hits.len()));
+                            }
+                            {
+                                let buf = INPUTBUF_ADDR.load(Ordering::Relaxed);
+                                let idx = DICT_IDX.load(Ordering::Relaxed);
+                                if false && buf != 0 && idx < DICT.len() && is_writable(buf, 64) {
+                                    let cand = DICT[idx];
+                                    let bytes = cand.as_bytes();
+                                    let dst = buf as *mut u8;
+                                    for i in 0..64 {
+                                        *dst.add(i) = 0;
+                                    }
+                                    for (i, b) in bytes.iter().enumerate().take(63) {
+                                        *dst.add(i) = *b;
+                                    }
+                                    *dst.add(bytes.len().min(63)) = 0;
+                                    DICT_IDX.store(idx + 1, Ordering::Relaxed);
+                                    log(&format!(
+                                        "ORACLE replay cand={cand:?} buf={buf:#x} idx={idx}"
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
@@ -2099,6 +4397,15 @@ extern "system" fn hk_virtual_protect(
                     ));
                 }
             }
+        }
+        if STEP_ON.load(Ordering::Relaxed) {
+            std::arch::asm!(
+                "pushfq",
+                "or qword ptr [rsp], 0x100",
+                "popfq",
+                options(nostack)
+            );
+        }
         }
         ret
     }
@@ -2698,10 +5005,24 @@ extern "system" fn veh(ep: *mut ExceptionPointers) -> i32 {
         }
         let rec = &*rec_ptr;
         // single-step tracer
+        if rec.code == 0x8000_0004 && !STEP_ON.load(Ordering::Relaxed) {
+            let efl = (ctx_ptr as usize + 0x44) as *mut u32;
+            *efl &= !0x100;
+            return -1;
+        }
+        if rec.code == 0xc000_001d {
+            let c = ctx_ptr as usize;
+            let rip = *((c + 0xf8) as *const usize);
+            let base = EXE_BASE.load(Ordering::Relaxed);
+            if base != 0 && rip == base + 0x654D0 {
+                log("VEH: illegal instr at verify anti-debug trap +0x654D0 -> passing to SEH");
+                return 0;
+            }
+        }
         if rec.code == 0x8000_0004 && STEP_ON.load(Ordering::Relaxed) {
             let c = ctx_ptr as usize;
             let rip = *((c + 0xf8) as *const usize);
-            let efl = (c + 0xf0) as *mut usize;
+            let efl = (c + 0x44) as *mut u32;
             // always clear TF first so our own handling doesn't nest
             *efl &= !0x100;
             let base = EXE_BASE.load(Ordering::Relaxed);
@@ -2716,10 +5037,8 @@ extern "system" fn veh(ep: *mut ExceptionPointers) -> i32 {
                 let i = STEP_IDX.fetch_add(1, Ordering::Relaxed);
                 STEP_RING[i % STEP_RING_N] = (rip - base) as u32;
             }
-            // keep tracing everywhere (except our own module) by re-arming TF
-            if !in_self {
-                *efl |= 0x100;
-            }
+            // keep tracing everywhere (including our own module) by re-arming TF
+            *efl |= 0x100;
             return -1; // EXCEPTION_CONTINUE_EXECUTION
         }
         // stack-overflow forensics: identify recursion loop and faulting region
@@ -2794,6 +5113,12 @@ extern "system" fn veh(ep: *mut ExceptionPointers) -> i32 {
                 let rip = *((ctx_ptr as usize + 0xf8) as *const usize);
                 let base = EXE_BASE.load(Ordering::Relaxed);
                 let rva = if base != 0 && rip >= base { rip - base } else { rip };
+                if rec.code == 0xe0cf_1337 {
+                    if EXC_ACTIVE.swap(true, Ordering::SeqCst) {
+                        // re-entrant fault inside our own VEH work: bail out
+                        return 0; // EXCEPTION_CONTINUE_SEARCH
+                    }
+                }
                 let tamper = if rec.code == 0xe0cf_1337 {
                     format_tamper_state(base)
                 } else {
@@ -2809,6 +5134,175 @@ extern "system" fn veh(ep: *mut ExceptionPointers) -> i32 {
                     caller_rvas(0, 12),
                     tamper
                 ));
+                if rec.code == 0xe0cf_1337 {
+                    let c = ctx_ptr as usize;
+                    let g = |o: usize| { *( (c + o) as *const usize) };
+                    log(&format!(
+                        "REGS rax={:#x} rcx={:#x} rdx={:#x} rbx={:#x} rsp={:#x} rbp={:#x} rsi={:#x} rdi={:#x} r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x}",
+                        g(0x78), g(0x80), g(0x88), g(0x90), g(0x98), g(0xa0), g(0xb0), g(0xb8),
+                        g(0xc0), g(0xc8), g(0xd0), g(0xd8), g(0xe0), g(0xe8), g(0xf0), g(0xf8)
+                    ));
+                    // scan stack FIRST: only the check-window verify (has +0x5466b)
+                    let base = EXE_BASE.load(Ordering::Relaxed);
+                    if base != 0 {
+                        let rsp0 = g(0x98);
+                        let mut found = false;
+                        let mut a = rsp0 & !0x7;
+                        let end = rsp0.saturating_add(0x30000);
+                        while a < end {
+                            if is_readable(a, 8) && u64_at(a) == (base + 0x5466b) as u64 {
+                                found = true;
+                                break;
+                            }
+                            a += 8;
+                        }
+                        if found {
+                            log("VEH: check-window verify confirmed -> FAST LIVE DUMP");
+                            if is_writable(base + 0xae590, 8) {
+                                *((base + 0xae590) as *mut u64) = 0;
+                            }
+                            if is_writable(base + 0xada40, 4) {
+                                *((base + 0xada40) as *mut u32) = 0;
+                            }
+                            dump_arena_suspended(&self_dir(), "live", base);
+                            if is_writable(base + 0xae590, 8) {
+                                *((base + 0xae590) as *mut u64) = 0;
+                            }
+                            if is_writable(base + 0xada40, 4) {
+                                *((base + 0xada40) as *mut u32) = 0;
+                            }
+                            log("VEH: live dump done, threads resumed");
+                        }
+                    }
+                    EXC_ACTIVE.store(false, Ordering::SeqCst);
+                }
+                if rec.code == 0xe0cf_1337 {
+                    let c = ctx_ptr as usize;
+                    let rsp0 = *((c + 0x98) as *const usize);
+                    let teb = teb_ptr();
+                    let sb = if is_readable(teb + 0x08, 8) {
+                        *((teb + 0x08) as *const usize)
+                    } else {
+                        rsp0.saturating_add(0x40000)
+                    };
+                    let end = sb.min(rsp0.saturating_add(0x40000));
+                    let mut found: Vec<String> = Vec::new();
+                    let mut a = rsp0 & !0xfff;
+                    while a < end && found.len() < 200 {
+                        if is_readable(a, 0x1000) {
+                            let slice = std::slice::from_raw_parts(a as *const u8, 0x1000);
+                            let mut run: Vec<u8> = Vec::new();
+                            for &bb in slice.iter().chain(std::iter::once(&0u8)) {
+                                if (0x20..0x7f).contains(&bb) {
+                                    run.push(bb);
+                                } else {
+                                    if run.len() >= 5 {
+                                        let s = String::from_utf8_lossy(&run).into_owned();
+                                        if !found.contains(&s) {
+                                            found.push(s);
+                                        }
+                                    }
+                                    run.clear();
+                                }
+                            }
+                            let mut wrun: Vec<u16> = Vec::new();
+                            let mut i = 0usize;
+                            while i + 1 < slice.len() {
+                                let w = u16::from_le_bytes([slice[i], slice[i + 1]]);
+                                if (0x20..0x7f).contains(&w) {
+                                    wrun.push(w);
+                                } else {
+                                    if wrun.len() >= 5 {
+                                        let s = String::from_utf16_lossy(&wrun);
+                                        if !found.contains(&s) {
+                                            found.push(s);
+                                        }
+                                    }
+                                    wrun.clear();
+                                }
+                                i += 2;
+                            }
+                        }
+                        a = a.saturating_add(0x1000);
+                    }
+                    for s in &found {
+                        log(&format!("STACKSTR rsp={rsp0:#x} {s:?}"));
+                    }
+                }
+                if rec.code == 0xe0cf_1337 {
+                    let base2 = EXE_BASE.load(Ordering::Relaxed);
+                    let objp = if base2 != 0 && is_readable(base2 + 0xADD80, 8) {
+                        *((base2 + 0xADD80) as *const usize)
+                    } else {
+                        0
+                    };
+                    if objp != 0 && is_readable(objp, 0x400) {
+                        let exc_n = VMP_EXC_CNT.fetch_add(1, Ordering::Relaxed);
+                        dump_vmpdata(&format!("EXC{exc_n}"));
+                        log(&format!(
+                            "OBJDUMP obj={objp:#x} hex={}",
+                            safe_hex(objp as *const u8, 0x400, 0x400)
+                        ));
+                        log(&format!(
+                            "OBJDUMP asc={:?}",
+                            safe_ascii(objp as *const u8, 0x400, 0x400)
+                        ));
+                        let vp_fn: unsafe extern "system" fn(
+                            *mut c_void,
+                            usize,
+                            u32,
+                            *mut u32,
+                        ) -> i32 = if O_VP != 0 {
+                            std::mem::transmute(O_VP)
+                        } else {
+                            VirtualProtect
+                        };
+                        let meta = *(objp as *const usize);
+                        if meta >= 0x10000 {
+                            let mut oldp = 0u32;
+                            let was_r = is_readable(meta, 0x1000);
+                            if !was_r {
+                                let _ = vp_fn(meta as *mut c_void, 0x1000, 0x04, &mut oldp);
+                            }
+                            if is_readable(meta, 0x1000) {
+                                log(&format!(
+                                    "META ptr={meta:#x} asc={:?} hex={}",
+                                    safe_ascii(meta as *const u8, 0x400, 0x400),
+                                    safe_hex(meta as *const u8, 0x100, 0x100)
+                                ));
+                            }
+                            if !was_r {
+                                let mut tmp = 0u32;
+                                let _ = vp_fn(meta as *mut c_void, 0x1000, oldp, &mut tmp);
+                            }
+                        }
+                        for i in 0..8 {
+                            if !is_readable(objp + 8 + i * 8, 8) {
+                                continue;
+                            }
+                            let sp = *((objp + 8 + i * 8) as *const usize);
+                            if sp < 0x10000 {
+                                continue;
+                            }
+                            let mut oldp = 0u32;
+                            let was_r = is_readable(sp, 0x1000);
+                            if !was_r {
+                                let _ = vp_fn(sp as *mut c_void, 0x1000, 0x04, &mut oldp);
+                            }
+                            if is_readable(sp, 0x1000) {
+                                log(&format!(
+                                    "SHARD{i} ptr={sp:#x} asc={:?} hex={}",
+                                    safe_ascii(sp as *const u8, 0x400, 0x400),
+                                    safe_hex(sp as *const u8, 0x100, 0x100)
+                                ));
+                            }
+                            if !was_r {
+                                let mut tmp = 0u32;
+                                let _ = vp_fn(sp as *mut c_void, 0x1000, oldp, &mut tmp);
+                            }
+                        }
+                    }
+                }
             }
         }
         if rec.code == 0xc000_0005 {
@@ -3046,6 +5540,13 @@ extern "system" fn hk_getch() -> i32 {
             if let Some(_g) = HookGuard::enter() {
                 log(&format!("_getch Enter submitted tid={tid}"));
             }
+            // re-dump process memory at the exact moment Enter fires: the
+            // verify function jumps into a transient VM buffer that is freed
+            // right after the check, so a login-screen-time dump misses it.
+            unsafe {
+                STUB_DUMP_DONE.store(false, Ordering::SeqCst);
+                dump_stub_tables("_enter");
+            }
         }
         ch
     }
@@ -3260,6 +5761,82 @@ unsafe fn init_once() {
             }
         }
         log(&format!("BCrypt trampoline hooks armed: {bc_ok}/7"));
+        let shell_ok = crate::dmaspoof::install_trampoline_into(
+            b"shell32.dll\0",
+            "ShellExecuteW",
+            hk_shell_execute_w as *const () as u64,
+            std::ptr::addr_of_mut!(O_SHELL_EXECUTE_W),
+        );
+        log(&format!("ShellExecuteW trampoline armed: {shell_ok}"));
+        let sex_a_ok = crate::dmaspoof::install_trampoline_into(
+            b"shell32.dll\0",
+            "ShellExecuteExA",
+            hk_shell_exec_ex_a as *const () as u64,
+            std::ptr::addr_of_mut!(O_SHELL_EXEC_EX_A),
+        );
+        let sex_w_ok = crate::dmaspoof::install_trampoline_into(
+            b"shell32.dll\0",
+            "ShellExecuteExW",
+            hk_shell_exec_ex_w as *const () as u64,
+            std::ptr::addr_of_mut!(O_SHELL_EXEC_EX_W),
+        );
+        log(&format!("ShellExecuteExA armed: {sex_a_ok}, ShellExecuteExW armed: {sex_w_ok}"));
+        let gti_ok = crate::dmaspoof::install_trampoline_into(
+            b"advapi32.dll\0",
+            "GetTokenInformation",
+            hk_get_token_information as *const () as u64,
+            std::ptr::addr_of_mut!(O_GET_TOKEN_INFO),
+        );
+        let pc_ok = crate::dmaspoof::install_trampoline_into(
+            b"advapi32.dll\0",
+            "PrivilegeCheck",
+            hk_privilege_check as *const () as u64,
+            std::ptr::addr_of_mut!(O_PRIVILEGE_CHECK),
+        );
+        let atp_ok = crate::dmaspoof::install_trampoline_into(
+            b"advapi32.dll\0",
+            "AdjustTokenPrivileges",
+            hk_adjust_token_privileges as *const () as u64,
+            std::ptr::addr_of_mut!(O_ADJUST_TOKEN_PRIV),
+        );
+        let ewx_ok = crate::dmaspoof::install_trampoline_into(
+            b"user32.dll\0",
+            "ExitWindowsEx",
+            hk_exit_windows_ex as *const () as u64,
+            std::ptr::addr_of_mut!(O_EXIT_WINDOWS_EX),
+        );
+        let exit_ok = crate::dmaspoof::install_trampoline_into(
+            b"kernel32.dll\0",
+            "ExitProcess",
+            hk_exit as *const () as u64,
+            std::ptr::addr_of_mut!(O_EXIT),
+        );
+        let term_ok = crate::dmaspoof::install_trampoline_into(
+            b"kernel32.dll\0",
+            "TerminateProcess",
+            hk_term as *const () as u64,
+            std::ptr::addr_of_mut!(O_TERM),
+        );
+        log(&format!("Token/Exit hooks armed: gti={gti_ok} pc={pc_ok} atp={atp_ok} ewx={ewx_ok} exit={exit_ok} term={term_ok}"));
+        let cw_ok = crate::dmaspoof::install_trampoline_into(
+            b"user32.dll\0",
+            "CreateWindowExW",
+            hk_create_window_ex_w as *const () as u64,
+            std::ptr::addr_of_mut!(O_CREATE_WINDOW_EX_W),
+        );
+        let sw_ok = crate::dmaspoof::install_trampoline_into(
+            b"user32.dll\0",
+            "ShowWindow",
+            hk_show_window as *const () as u64,
+            std::ptr::addr_of_mut!(O_SHOW_WINDOW),
+        );
+        let cp_ok = crate::dmaspoof::install_trampoline_into(
+            b"kernel32.dll\0",
+            "CreateProcessA",
+            hk_create_process_a as *const () as u64,
+            std::ptr::addr_of_mut!(O_CREATE_PROCESS_A),
+        );
+        log(&format!("UI/Process hooks armed: cw={cw_ok} sw={sw_ok} cp={cp_ok}"));
         let vp_ok = crate::dmaspoof::install_trampoline_into(
             b"kernelbase.dll\0",
             "VirtualProtect",
@@ -3282,6 +5859,10 @@ unsafe fn init_once() {
             }
         }
         log(&format!("Submit-window API tracers armed: {tracer_ok}/6"));
+        // snapshot original VirtualQuery for VEH-context use
+        if O_VQ != 0 {
+            VQ_SNAP.store(O_VQ, Ordering::SeqCst);
+        }
         let ntdll = GetModuleHandleA(b"ntdll.dll\0".as_ptr());
         if !ntdll.is_null() {
             let p = GetProcAddress(ntdll, b"NtQueryInformationThread\0".as_ptr());
@@ -3291,10 +5872,19 @@ unsafe fn init_once() {
         }
         log(&format!("NtQueryInformationThread resolved: {}", O_NTQIT != 0));
         crate::dmaspoof::install_memcmp_inline();
+
+        // Install inline hook at verify return (0x870C2 = RVA after call 0x77D80 at 0x870BD)
+        let exe_base = EXE_BASE.load(Ordering::Relaxed);
+        if exe_base != 0 {
+            let verify_ret = exe_base + 0x870C2;
+            // Write JMP to hook (overwrites first 16 bytes)
+            crate::dmaspoof::write_jmp_patch_public(verify_ret, hk_verify_ret as u64);
+            log(&format!("Verify return inline hook armed at {verify_ret:#x}"));
+        }
     }
 
     IN_HOOK.with(|c| c.set(0));
-    TRACE_ACTIVE.store(true, Ordering::SeqCst);
+    TRACE_ACTIVE.store(false, Ordering::SeqCst);
     INIT_DONE.store(true, Ordering::Release);
 }
 

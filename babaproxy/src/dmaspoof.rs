@@ -1036,3 +1036,63 @@ pub unsafe fn install() {
         "trampoline hooks installed: {ok}/10 (kernelbase Reg*/OpenProcess/QFPIN + user32 MessageBox)"
     ));
 }
+
+/// Resolve the SSN (syscall number) of an ntdll Nt* function by decoding its
+/// stub head (mov r10,rcx; mov eax,imm32) — works even when the stub is
+/// inline-hooked after the immediate.
+pub unsafe fn syscall_ssn(name: &[u8]) -> Option<u32> {
+    let h = GetModuleHandleA(b"ntdll.dll\0".as_ptr());
+    if h.is_null() {
+        return None;
+    }
+    let p = GetProcAddress(h, name.as_ptr()) as *const u8;
+    if p.is_null() {
+        return None;
+    }
+    decode_syscall_stub(p)?;
+    // ssn is the imm32 operand of "mov eax, imm32" (bytes 4..8)
+    let ssn = u32::from_le_bytes([
+        *p.add(4),
+        *p.add(5),
+        *p.add(6),
+        *p.add(7),
+    ]);
+    Some(ssn)
+}
+
+/// Windows x64 direct syscall with 5 arguments (arg5 via [rsp+0x20]).
+pub fn direct_syscall5(ssn: u32, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> i32 {
+    let ret: i32;
+    unsafe {
+        core::arch::asm!(
+            "sub rsp, 0x30",
+            "mov [rsp+0x28], {a5}",
+            "mov r10, {a1}",
+            "mov eax, {ssn:e}",
+            "syscall",
+            "add rsp, 0x30",
+            a1 = in(reg) a1,
+            a5 = in(reg) a5,
+            ssn = in(reg) ssn,
+            in("rdx") a2,
+            in("r8") a3,
+            in("r9") a4,
+            lateout("rax") ret,
+            out("r10") _,
+            out("r11") _,
+        );
+    }
+    ret
+}
+
+/// Public wrapper for inline hook installation at arbitrary address
+pub unsafe fn make_trampoline_public(p: *mut u8) -> Option<*mut c_void> {
+    make_trampoline(p)
+}
+
+/// Public wrapper for writing JMP patch at arbitrary address
+pub unsafe fn write_jmp_patch_public(p: usize, target: u64) {
+    let old = protect_rw(p, 16);
+    write_jmp_patch(p, target);
+    restore_prot(p, 16, old);
+}
